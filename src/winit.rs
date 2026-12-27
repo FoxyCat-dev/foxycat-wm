@@ -1,27 +1,59 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use smithay::{
     backend::{
-        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
-        winit::{self, WinitEvent},
+        renderer::{
+            damage::OutputDamageTracker,
+            gles::{GlesRenderer, GlesTexture},
+        },
+        winit::{self, WinitEvent, WinitGraphicsBackend},
     },
     desktop::layer_map_for_output,
     output::{Mode, Output, PhysicalProperties, Subpixel},
-    reexports::calloop::EventLoop,
+    reexports::{calloop::EventLoop, wayland_server::protocol::wl_buffer},
     utils::{Rectangle, Transform},
 };
 
-use crate::{FoxycatWm, window::WmRenderElement};
+use crate::{
+    FoxycatWm,
+    screencopy::{ScreencopyBackend, ScreencopyRequest, capture_output_to_shm},
+    window::WmRenderElement,
+};
+
+struct WinitScreencopyBackend {
+    backend: Rc<RefCell<WinitGraphicsBackend<GlesRenderer>>>,
+}
+
+impl ScreencopyBackend for WinitScreencopyBackend {
+    fn capture_shm(
+        &mut self,
+        wm: &mut FoxycatWm,
+        request: &ScreencopyRequest,
+        buffer: &wl_buffer::WlBuffer,
+    ) -> Result<(), String> {
+        let mut backend = self
+            .backend
+            .try_borrow_mut()
+            .map_err(|_| "winit renderer is busy".to_owned())?;
+        capture_output_to_shm::<GlesRenderer, GlesTexture>(wm, backend.renderer(), request, buffer)
+    }
+}
 
 pub fn init_winit(
     event_loop: &mut EventLoop<FoxycatWm>,
     state: &mut FoxycatWm,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut backend, winit) = winit::init()?;
+    let (backend, winit) = winit::init()?;
+    let backend = Rc::new(RefCell::new(backend));
     state.nested_winit = true;
+    state.screencopy_backend = Some(Rc::new(RefCell::new(WinitScreencopyBackend {
+        backend: backend.clone(),
+    })));
 
     let mode = Mode {
-        size: backend.window_size(),
+        size: backend.borrow().window_size(),
         refresh: 60_000,
     };
 
@@ -47,8 +79,9 @@ pub fn init_winit(
     state.ipc_upsert_output(mode.size.w, mode.size.h);
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
-    backend.window().request_redraw();
+    backend.borrow().window().request_redraw();
 
+    let backend_for_events = backend.clone();
     event_loop
         .handle()
         .insert_source(winit, move |event, _, state| {
@@ -70,6 +103,7 @@ pub fn init_winit(
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
+                    let mut backend = backend_for_events.borrow_mut();
                     let size = backend.window_size();
                     let damage = Rectangle::from_size(size);
                     let locked = state.session_locked();

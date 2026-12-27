@@ -2,7 +2,7 @@
 
 FoxyCat's Wayland compositor and window manager built on [Smithay](https://github.com/Smithay/smithay) (MIT).
 
-Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activation, primary selection, SIGHUP config reload, remaining v1 protocols and session lock**.
+Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activation, primary selection, SIGHUP config reload, remaining v1 protocols, session lock and screencopy**.
 
 ## Current status
 
@@ -10,7 +10,8 @@ Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activat
 - **Renderer selection (FR-WM-002/003):** `renderer = "auto" | "gl" | "pixman"` config applied on udev backend; `auto` prefers GL/EGL and falls back to the pixman software renderer with a diagnostic when GL initialization fails. Nested winit uses GL (logs a diagnostic if pixman is requested).
 - **Output configuration (FR-WM-004/023):** `[outputs."<connector>"]` settings are applied through DRM: `enabled`, `mode` (`WxH` or `WxH@R`, closest refresh match), `position`, `scale`, `rotation` (`normal`/`left`/`right`/`inverted`), `primary` (at most one; first enabled output primary when unset). Unconfigured outputs use preferred mode at scale 1.0 and are auto-placed to the right. Unknown connectors/unavailable modes warn and fall back. Output hotplug publishes/removes IPC outputs and relocates windows from removed outputs; primary changes propagate over IPC.
 - **Input (FR-WM-005):** libinput handles keyboard/pointer/touchpad hotplug, relative pointer motion (winit absolute), scroll axes, LEDs for added keyboards; keyboard layout/variant/options come from `wm.toml` with `XKB_DEFAULT_*` fallback.
-- Wayland globals: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat`, `wl_output`, `xdg_output`, `wl_data_device_manager`, `xdg_shell`, `zxdg_decoration_manager_v1`, `xdg_activation_v1`, `wp_primary_selection_unstable_v1`, `wlr_layer_shell_v1`, pointer constraints, viewporter, `wp_single_pixel_buffer_v1`, `zwp_idle_inhibit_manager_v1`, `zwp_relative_pointer_v1`, `ext_session_lock_v1`, `xwayland_shell_v1`, `xwayland_keyboard_grab`
+- Wayland globals: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat`, `wl_output`, `xdg_output`, `wl_data_device_manager`, `xdg_shell`, `zxdg_decoration_manager_v1`, `xdg_activation_v1`, `wp_primary_selection_unstable_v1`, `wlr_layer_shell_v1`, pointer constraints, viewporter, `wp_single_pixel_buffer_v1`, `zwp_idle_inhibit_manager_v1`, `zwp_relative_pointer_v1`, `ext_session_lock_v1`, `zwlr_screencopy_manager_v1`, `xwayland_shell_v1`, `xwayland_keyboard_grab`
+- **Screen capture (FR-WM-025):** `zwlr_screencopy_manager_v1` (v3) captures full outputs and logical regions into client `wl_shm` ARGB8888 buffers, rendering the current composited scene (normal/XWayland windows, layer-shell surfaces, session-lock surfaces when locked, and optional cursor overlay) into an offscreen output-sized framebuffer honoring output scale and rotation/transform. Supports sequential and simultaneous frames, `copy_with_damage`, clipped/out-of-range regions, protocol errors for invalid or already-used buffers, and safe cancellation/destroy/disconnect paths.
 - **Session lock (FR-WM-014):** `ext_session_lock_v1` switches the compositor into locked mode atomically on request: normal windows, layer-shell surfaces and other clients stop rendering (only the lock client's per-output lock surfaces are drawn, falling back to an opaque black frame when an output has no live lock surface), keyboard focus moves to its lock surfaces with keybindings bypassed, pointer grabs and normal pointer/toplevel focus are cleared, and only lock-surface pointer/keyboard input is delivered. The `locked` event waits for a locked frame on every output; output mode changes re-configure lock surfaces and output removal/re-addition stays covered. Unlock happens only on `unlock_and_destroy`; a disconnected lock client leaves the session locked with black fallback frames and further lock requests are rejected.
 - xdg-shell toplevels: map, render, pointer focus/raise on click, keyboard focus, basic move/resize requests, popups
 - **Extra protocol support (FR-WM-009):** `wp_single_pixel_buffer_v1` buffers render through the Smithay surface-element/GL/pixman paths; `zwp_idle_inhibit_manager_v1` tracks inhibitor counts per surface (`idle_inhibited()` prunes dead surfaces) for future idle/DPMS policy; `zwp_relative_pointer_v1` receives relative motion events from both relative and absolute pointer input.
@@ -26,7 +27,7 @@ Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activat
 - CLI: `foxycat-wm [--backend auto|udev|winit] [-c|--command PROGRAM [ARGS...]]` (optionally spawns a Wayland client inside the compositor; the command is started after XWayland is ready when available so it inherits `DISPLAY`, or immediately with a diagnostic when XWayland is unavailable; `--udev`/`--winit` aliases)
 - Set `WAYLAND_DISPLAY` for children automatically; listen socket auto-selected
 
-Not yet implemented in this milestone: shell/greeter lifecycle and `--greeter` mode, `zwlr_screencopy_manager_v1`, layer-shell input focus priority, and Wayland DnD transport. These follow in subsequent milestones.
+Not yet implemented in this milestone: shell/greeter lifecycle and `--greeter` mode, layer-shell input focus priority, and Wayland DnD transport. These follow in subsequent milestones.
 
 ## Build and run
 

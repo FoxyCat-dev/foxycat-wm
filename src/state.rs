@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::process::Command as ProcessCommand;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use foxycat_config::{LoadOptions, load_and_log};
@@ -21,6 +23,7 @@ use smithay::{
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
         },
+        wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         wayland_server::{
             Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -122,6 +125,9 @@ pub struct FoxycatWm {
     // Session lock state (FR-WM-014)
     pub(crate) active_session_lock: Option<crate::session_lock::ActiveSessionLock>,
 
+    // Screencopy (FR-WM-025)
+    pub(crate) screencopy_backend: Option<Rc<RefCell<dyn crate::screencopy::ScreencopyBackend>>>,
+
     // IPC integration
     pub(crate) ipc_handle: Option<ServerHandle>,
     _ipc_server: Option<IpcServer>,
@@ -194,6 +200,7 @@ impl FoxycatWm {
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
+        let _screencopy_global = dh.create_global::<Self, ZwlrScreencopyManagerV1, _>(3, ());
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
@@ -270,6 +277,7 @@ impl FoxycatWm {
             xdisplay: None,
             pending_command: None,
             active_session_lock: None,
+            screencopy_backend: None,
             ipc_handle,
             _ipc_server: ipc_server,
             socket_name,

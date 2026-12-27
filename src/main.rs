@@ -8,6 +8,7 @@ mod handlers;
 mod input;
 mod ipc_bridge;
 mod output_config;
+mod screencopy;
 mod session_lock;
 mod state;
 mod udev;
