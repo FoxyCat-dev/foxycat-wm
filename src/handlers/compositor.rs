@@ -39,12 +39,14 @@ impl CompositorHandler for FoxycatWm {
                 .find(|w| w.toplevel().unwrap().wl_surface() == &root)
             {
                 window.on_commit();
+                window.sync_content_size();
             }
         };
 
         xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
         super::layer_shell::handle_commit(&self.space, surface);
         resize_grab::handle_commit(&mut self.space, surface);
+        self.sync_toplevel_locations();
     }
 }
 

@@ -4,8 +4,9 @@
 //! enters a ResizeSurfaceGrab state.
 
 use crate::FoxycatWm;
+use crate::window::ManagedWindow;
 use smithay::{
-    desktop::{Space, Window},
+    desktop::Space,
     input::pointer::{
         AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
         GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -46,22 +47,26 @@ impl From<xdg_toplevel::ResizeEdge> for ResizeEdge {
 
 pub struct ResizeSurfaceGrab {
     start_data: PointerGrabStartData<FoxycatWm>,
-    window: Window,
+    window: ManagedWindow,
 
     edges: ResizeEdge,
 
     initial_rect: Rectangle<i32, Logical>,
+    /// Height of the server-side titlebar included in `initial_rect`; the
+    /// client content size is `frame_size - decoration_height`.
+    decoration_height: i32,
     last_window_size: Size<i32, Logical>,
 }
 
 impl ResizeSurfaceGrab {
     pub fn start(
         start_data: PointerGrabStartData<FoxycatWm>,
-        window: Window,
+        window: ManagedWindow,
         edges: ResizeEdge,
-        initial_window_rect: Rectangle<i32, Logical>,
+        initial_frame_rect: Rectangle<i32, Logical>,
+        decoration_height: i32,
     ) -> Self {
-        let initial_rect = initial_window_rect;
+        let initial_rect = initial_frame_rect;
 
         ResizeSurfaceState::with(window.toplevel().unwrap().wl_surface(), |state| {
             *state = ResizeSurfaceState::Resizing {
@@ -70,12 +75,14 @@ impl ResizeSurfaceGrab {
             };
         });
 
+        let content_height = (initial_rect.size.h - decoration_height).max(1);
         Self {
             start_data,
             window,
             edges,
             initial_rect,
-            last_window_size: initial_rect.size,
+            decoration_height,
+            last_window_size: Size::from((initial_rect.size.w.max(1), content_height)),
         }
     }
 }
@@ -112,6 +119,11 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
             new_window_height = (self.initial_rect.size.h as f64 + delta.y) as i32;
         }
 
+        // `initial_rect` is the frame rect (content + titlebar); the client
+        // configure size only describes content.
+        let mut new_content_width = new_window_width.max(1);
+        let mut new_content_height = (new_window_height - self.decoration_height).max(1);
+
         let (min_size, max_size) =
             compositor::with_states(self.window.toplevel().unwrap().wl_surface(), |states| {
                 let mut guard = states.cached_state.get::<SurfaceCachedState>();
@@ -133,10 +145,9 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
             max_size.h
         };
 
-        self.last_window_size = Size::from((
-            new_window_width.max(min_width).min(max_width),
-            new_window_height.max(min_height).min(max_height),
-        ));
+        new_content_width = new_content_width.max(min_width).min(max_width);
+        new_content_height = new_content_height.max(min_height).min(max_height);
+        self.last_window_size = Size::from((new_content_width, new_content_height));
 
         let xdg = self.window.toplevel().unwrap();
         xdg.with_pending_state(|state| {
@@ -337,14 +348,14 @@ impl ResizeSurfaceState {
 }
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
+pub fn handle_commit(space: &mut Space<ManagedWindow>, surface: &WlSurface) -> Option<()> {
     let window = space
         .elements()
         .find(|w| w.toplevel().unwrap().wl_surface() == surface)
         .cloned()?;
 
     let mut window_loc = space.element_location(&window)?;
-    let geometry = window.geometry();
+    let frame_size = window.frame_size();
 
     let new_loc: Point<Option<i32>, Logical> = ResizeSurfaceState::with(surface, |state| {
         state
@@ -355,11 +366,11 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
                 edges.intersects(ResizeEdge::TOP_LEFT).then(|| {
                     let new_x = edges
                         .intersects(ResizeEdge::LEFT)
-                        .then_some(initial_rect.loc.x + (initial_rect.size.w - geometry.size.w));
+                        .then_some(initial_rect.loc.x + (initial_rect.size.w - frame_size.w));
 
                     let new_y = edges
                         .intersects(ResizeEdge::TOP)
-                        .then_some(initial_rect.loc.y + (initial_rect.size.h - geometry.size.h));
+                        .then_some(initial_rect.loc.y + (initial_rect.size.h - frame_size.h));
 
                     (new_x, new_y).into()
                 })

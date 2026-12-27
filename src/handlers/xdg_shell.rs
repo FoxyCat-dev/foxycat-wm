@@ -1,13 +1,13 @@
 use smithay::{
-    desktop::{
-        PopupKind, PopupManager, Space, Window, find_popup_root_surface, get_popup_toplevel_coords,
-    },
+    desktop::{PopupKind, PopupManager, Space, find_popup_root_surface, get_popup_toplevel_coords},
     input::{
         Seat,
         pointer::{Focus, GrabStartData as PointerGrabStartData},
     },
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel,
+        },
         wayland_server::{
             Resource,
             protocol::{wl_seat, wl_surface::WlSurface},
@@ -18,7 +18,7 @@ use smithay::{
         compositor::with_states,
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+            XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
         },
     },
 };
@@ -26,6 +26,7 @@ use smithay::{
 use crate::{
     FoxycatWm,
     grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+    window::ManagedWindow,
 };
 
 impl XdgShellHandler for FoxycatWm {
@@ -116,7 +117,8 @@ impl XdgShellHandler for FoxycatWm {
                 .unwrap()
                 .clone();
             let initial_window_location = self.space.element_location(&window).unwrap();
-            let initial_window_size = window.geometry().size;
+            let initial_frame_rect = Rectangle::new(initial_window_location, window.frame_size());
+            let titlebar_height = window.titlebar_height();
 
             surface.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Resizing);
@@ -128,7 +130,8 @@ impl XdgShellHandler for FoxycatWm {
                 start_data,
                 window,
                 edges.into(),
-                Rectangle::new(initial_window_location, initial_window_size),
+                initial_frame_rect,
+                titlebar_height,
             );
 
             pointer.set_grab(self, grab, serial, Focus::Clear);
@@ -164,7 +167,7 @@ fn check_grab(
 }
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
+pub fn handle_commit(popups: &mut PopupManager, space: &Space<ManagedWindow>, surface: &WlSurface) {
     // Handle toplevel commits.
     if let Some(window) = space
         .elements()
@@ -199,6 +202,20 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
             }
             PopupKind::InputMethod(ref _input_method) => {}
         }
+    }
+}
+
+impl XdgDecorationHandler for FoxycatWm {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.apply_server_side_decoration(&toplevel, None);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
+        self.apply_server_side_decoration(&toplevel, Some(mode));
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.apply_server_side_decoration(&toplevel, None);
     }
 }
 

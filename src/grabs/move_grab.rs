@@ -4,8 +4,8 @@
 //! enters a MoveSurfaceGrab state.
 
 use crate::FoxycatWm;
+use crate::window::ManagedWindow;
 use smithay::{
-    desktop::Window,
     input::pointer::{
         AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
         GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -18,7 +18,7 @@ use smithay::{
 
 pub struct MoveSurfaceGrab {
     pub start_data: PointerGrabStartData<FoxycatWm>,
-    pub window: Window,
+    pub window: ManagedWindow,
     pub initial_window_location: Point<i32, Logical>,
 }
 
@@ -34,9 +34,10 @@ impl PointerGrab<FoxycatWm> for MoveSurfaceGrab {
         handle.motion(data, None, event);
 
         let delta = event.location - self.start_data.location;
-        let new_location = self.initial_window_location.to_f64() + delta;
+        let new_location = (self.initial_window_location.to_f64() + delta).to_i32_round();
         data.space
-            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+            .map_element(self.window.clone(), new_location, true);
+        data.update_toplevel_location(&self.window, new_location);
     }
 
     fn relative_motion(

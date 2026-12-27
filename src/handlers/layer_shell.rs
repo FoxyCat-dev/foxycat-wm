@@ -2,13 +2,15 @@
 //! (pattern adapted from Smithay's anvil example, MIT).
 
 use smithay::{
-    desktop::{Space, Window, WindowSurfaceType, layer_map_for_output},
+    desktop::{Space, WindowSurfaceType, layer_map_for_output},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     wayland::{compositor::with_states, shell::wlr_layer::LayerSurfaceData},
 };
 
+use crate::window::ManagedWindow;
+
 /// Called from `CompositorHandler::commit` after buffer handling.
-pub fn handle_commit(space: &Space<Window>, surface: &WlSurface) {
+pub fn handle_commit(space: &Space<ManagedWindow>, surface: &WlSurface) {
     let Some(output) = space
         .outputs()
         .find(|output| {
