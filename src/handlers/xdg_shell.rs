@@ -34,8 +34,19 @@ impl XdgShellHandler for FoxycatWm {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        let window = Window::new_wayland_window(surface);
-        self.space.map_element(window, (0, 0), false);
+        self.register_toplevel(surface);
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.on_toplevel_identity_changed(surface.wl_surface());
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.on_toplevel_identity_changed(surface.wl_surface());
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.on_toplevel_destroyed(surface.wl_surface());
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

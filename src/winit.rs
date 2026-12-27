@@ -46,6 +46,7 @@ pub fn init_winit(
     output.set_preferred(mode);
 
     state.space.map_output(&output, (0, 0));
+    state.ipc_upsert_output(mode.size.w, mode.size.h);
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
     backend.window().request_redraw();
@@ -55,6 +56,7 @@ pub fn init_winit(
         .insert_source(winit, move |event, _, state| {
             match event {
                 WinitEvent::Resized { size, .. } => {
+                    let (width, height) = (size.w, size.h);
                     output.change_current_state(
                         Some(Mode {
                             size,
@@ -65,6 +67,7 @@ pub fn init_winit(
                         None,
                     );
                     layer_map_for_output(&output).arrange();
+                    state.ipc_upsert_output(width, height);
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
