@@ -1,10 +1,13 @@
 #![allow(irrefutable_let_patterns)]
 
+mod config;
 mod grabs;
 mod handlers;
 mod input;
+mod ipc_bridge;
 mod state;
 mod winit;
+mod workspaces;
 
 use std::ffi::OsString;
 use std::process::Command;

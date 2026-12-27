@@ -10,10 +10,13 @@ Implements `SPEC-WM-001`. Current milestone: **compositor core / nested winit ba
 - Wayland globals: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat`, `wl_output`, `xdg_output`, `wl_data_device_manager`, `xdg_shell`, `wlr_layer_shell_v1`, pointer constraints
 - xdg-shell toplevels: map, render, pointer focus/raise on click, keyboard focus, basic move/resize requests, popups
 - Layer-shell surfaces: mapped onto outputs via Smithay `LayerMap` (rendered by `Space::render_output` with background/bottom below and top/overlay above windows), arranged on commit/output resize, initial configure sent
+- **IPC server (`foxycat-ipc`, pinned git rev):** binds `$XDG_RUNTIME_DIR/foxycat/wm.sock` with a custom `RequestHandler`, bridges client commands to the calloop event loop, publishes outputs, toplevels, workspace changes and focus state; implements `activate_workspace`, `focus_toplevel`, `close_toplevel` with `invalid_id`/`unknown_command` responses
+- **Window-management state:** toplevel registry (id, app_id, title, workspace), focus tracking with activated states + keyboard focus, raises on click/focus, title/app_id change updates, close request delivery, dynamic workspace creation/removal/renumbering and per-workspace window visibility
+- **Configuration (`wm.toml` via `foxycat-config`, pinned git rev):** `renderer`, `input.keyboard` (applied to the keyboard via XKB; config > `XKB_DEFAULT_*` > `us`), `outputs.<connector>` (validated, stored for future output application), `keybindings` defaults/overrides with chord grammar, unknown-action warnings, duplicate/invalid-chord errors and default fallback
 - CLI: `foxycat-wm [-c|--command PROGRAM [ARGS...]]` (optionally spawns a Wayland client inside the nested compositor)
 - Set `WAYLAND_DISPLAY` for children automatically; listen socket auto-selected
 
-Not yet implemented in this milestone: udev/DRM/libinput backend, XWayland, server-side window decorations (xdg-decoration), greeter mode, session lock, `foxycat-ipc` integration, screencopy, configuration loading (`foxycat-config`), keybindings/workspaces. These follow in subsequent milestones.
+Not yet implemented in this milestone: udev/DRM/libinput backend, XWayland, server-side window decorations (xdg-decoration), greeter mode, session lock, screencopy, applying keybinding actions and `renderer`/`outputs` config, IPC `focus_toplevel`/workspace keyboard shortcuts. These follow in subsequent milestones.
 
 ## Build and run
 

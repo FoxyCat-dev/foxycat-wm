@@ -1,0 +1,593 @@
+//! `wm.toml` schema, defaults, and validation (`SPEC-WM-001` FR-WM-005/020/023).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use foxycat_config::{Component, ConfigSchema, Constraint};
+use serde::{Deserialize, Serialize};
+
+/// Known keybinding actions from SPEC-WM-001 FR-WM-020.
+pub const KNOWN_ACTIONS: [&str; 15] = [
+    "spawn_terminal",
+    "spawn_files",
+    "toggle_launcher",
+    "lock_session",
+    "cycle_next_window",
+    "cycle_prev_window",
+    "close_window",
+    "workspace_next",
+    "workspace_prev",
+    "move_window_to_next_workspace",
+    "move_window_to_prev_workspace",
+    "snap_left",
+    "snap_right",
+    "toggle_maximize",
+    "restore_or_minimize",
+];
+
+/// Default keybindings (FR-WM-020).
+pub const DEFAULT_KEYBINDINGS: [(&str, &str); 15] = [
+    ("spawn_terminal", "Super+Return"),
+    ("spawn_files", "Super+E"),
+    ("toggle_launcher", "Super+Space"),
+    ("lock_session", "Super+L"),
+    ("cycle_next_window", "Alt+Tab"),
+    ("cycle_prev_window", "Alt+Shift+Tab"),
+    ("close_window", "Alt+F4"),
+    ("workspace_next", "Super+Page_Down"),
+    ("workspace_prev", "Super+Page_Up"),
+    ("move_window_to_next_workspace", "Super+Shift+Page_Down"),
+    ("move_window_to_prev_workspace", "Super+Shift+Page_Up"),
+    ("snap_left", "Super+Left"),
+    ("snap_right", "Super+Right"),
+    ("toggle_maximize", "Super+Up"),
+    ("restore_or_minimize", "Super+Down"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RendererChoice {
+    #[default]
+    Auto,
+    Gl,
+    Pixman,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotationChoice {
+    Normal,
+    Left,
+    Right,
+    Inverted,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyboardConfig {
+    pub layout: Option<String>,
+    pub variant: Option<String>,
+    pub options: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputConfig {
+    pub keyboard: KeyboardConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub enabled: Option<bool>,
+    pub mode: Option<String>,
+    pub position: Option<String>,
+    pub scale: Option<f64>,
+    pub rotation: Option<RotationChoice>,
+    pub primary: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WmConfig {
+    pub renderer: RendererChoice,
+    pub input: InputConfig,
+    pub outputs: BTreeMap<String, OutputConfig>,
+    pub keybindings: BTreeMap<String, String>,
+}
+
+impl Default for WmConfig {
+    fn default() -> Self {
+        Self {
+            renderer: RendererChoice::Auto,
+            input: InputConfig::default(),
+            outputs: BTreeMap::new(),
+            keybindings: DEFAULT_KEYBINDINGS
+                .iter()
+                .map(|(action, chord)| ((*action).to_owned(), (*chord).to_owned()))
+                .collect(),
+        }
+    }
+}
+
+/// Effective keyboard settings resolved from config and `XKB_DEFAULT_*` env.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedKeyboard {
+    pub layout: String,
+    pub variant: String,
+    pub options: Option<String>,
+}
+
+impl WmConfig {
+    /// Resolves keyboard layout/variant/options: config values override the
+    /// `XKB_DEFAULT_*` environment, then built-in defaults (`us`/empty/none).
+    pub fn resolved_keyboard(&self) -> ResolvedKeyboard {
+        let keyboard = &self.input.keyboard;
+        let layout = non_empty(keyboard.layout.as_deref())
+            .or_else(|| env_non_empty("XKB_DEFAULT_LAYOUT"))
+            .unwrap_or_else(|| "us".to_owned());
+        let variant = non_empty(keyboard.variant.as_deref())
+            .or_else(|| env_non_empty("XKB_DEFAULT_VARIANT"))
+            .unwrap_or_default();
+        let options =
+            non_empty(keyboard.options.as_deref()).or_else(|| env_non_empty("XKB_DEFAULT_OPTIONS"));
+        ResolvedKeyboard {
+            layout,
+            variant,
+            options,
+        }
+    }
+}
+
+impl ConfigSchema for WmConfig {
+    const COMPONENT: Component = Component::Wm;
+
+    fn validate(&self) -> Vec<Constraint> {
+        let mut issues = Vec::new();
+
+        // Outputs
+        let mut primaries = Vec::new();
+        for (name, output) in &self.outputs {
+            let base = format!("outputs.{name}");
+            if let Some(scale) = output.scale
+                && (!scale.is_finite() || scale <= 0.0)
+            {
+                issues.push(Constraint::error(
+                    format!("{base}.scale"),
+                    "scale must be a positive finite number",
+                ));
+            }
+            if let Some(position) = &output.position
+                && parse_position(position).is_none()
+            {
+                issues.push(Constraint::error(
+                    format!("{base}.position"),
+                    "position must be \"x,y\" integers",
+                ));
+            }
+            if let Some(mode) = &output.mode
+                && !valid_mode(mode)
+            {
+                issues.push(Constraint::error(
+                    format!("{base}.mode"),
+                    "mode must be \"WxH\" or \"WxH@R\"",
+                ));
+            }
+            if output.primary == Some(true) {
+                primaries.push(name.clone());
+            }
+        }
+        if primaries.len() > 1 {
+            issues.push(Constraint::error(
+                "outputs",
+                format!("multiple primary outputs: {}", primaries.join(", ")),
+            ));
+        }
+
+        // Keybindings
+        let known: BTreeSet<&str> = KNOWN_ACTIONS.iter().copied().collect();
+        let mut chords: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for (action, chord) in &self.keybindings {
+            if !known.contains(action.as_str()) {
+                issues.push(Constraint::warning(
+                    format!("keybindings.{action}"),
+                    "unknown action (ignored)",
+                ));
+                continue;
+            }
+            if chord.is_empty() {
+                // Empty string disables the action.
+                continue;
+            }
+            match parse_chord(chord) {
+                Ok(parsed) => chords
+                    .entry(parsed.normalized())
+                    .or_default()
+                    .push(action.as_str()),
+                Err(error) => issues.push(Constraint::error(
+                    format!("keybindings.{action}"),
+                    error.to_string(),
+                )),
+            }
+        }
+        for (chord, actions) in chords {
+            if actions.len() > 1 {
+                issues.push(Constraint::error(
+                    "keybindings",
+                    format!(
+                        "duplicate chord \"{chord}\" bound to: {}",
+                        actions.join(", ")
+                    ),
+                ));
+            }
+        }
+
+        issues
+    }
+}
+
+/// Modifier flags of a parsed chord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modifiers {
+    pub super_key: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+/// Parsed key chord (`Modifier[+Modifier...]+Key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chord {
+    pub modifiers: Modifiers,
+    pub key: String,
+}
+
+impl Chord {
+    /// Canonical string used for duplicate detection (fixed modifier order).
+    pub fn normalized(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.modifiers.super_key {
+            parts.push("Super");
+        }
+        if self.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.modifiers.alt {
+            parts.push("Alt");
+        }
+        if self.modifiers.shift {
+            parts.push("Shift");
+        }
+        parts.push(&self.key);
+        parts.join("+")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChordError(String);
+
+impl fmt::Display for ChordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChordError {}
+
+fn chord_error(message: impl Into<String>) -> ChordError {
+    ChordError(message.into())
+}
+
+/// Parses a single chord string per FR-WM-020: case-insensitive modifiers from
+/// `Super`, `Ctrl`, `Alt`, `Shift`; at least one of `Super`/`Ctrl`/`Alt`
+/// required; a non-empty key name (xkbcommon keysym name) at the end.
+pub fn parse_chord(chord: &str) -> Result<Chord, ChordError> {
+    let mut parts: Vec<&str> = chord.split('+').collect();
+    if parts.len() < 2 {
+        return Err(chord_error(
+            "chord must contain at least one modifier and a key",
+        ));
+    }
+    let key = parts.pop().expect("at least two parts");
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return Err(chord_error("missing or invalid key name"));
+    }
+
+    let mut modifiers = Modifiers::default();
+    for part in parts {
+        if part.is_empty() {
+            return Err(chord_error("empty modifier in chord"));
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "super" => set_modifier(&mut modifiers.super_key, "Super")?,
+            "ctrl" => set_modifier(&mut modifiers.ctrl, "Ctrl")?,
+            "alt" => set_modifier(&mut modifiers.alt, "Alt")?,
+            "shift" => set_modifier(&mut modifiers.shift, "Shift")?,
+            _ => return Err(chord_error(format!("unknown modifier \"{part}\""))),
+        }
+    }
+    if !(modifiers.super_key || modifiers.ctrl || modifiers.alt) {
+        return Err(chord_error(
+            "chord requires at least one of Super, Ctrl, or Alt",
+        ));
+    }
+    Ok(Chord {
+        modifiers,
+        key: key.to_owned(),
+    })
+}
+
+fn set_modifier(flag: &mut bool, name: &str) -> Result<(), ChordError> {
+    if *flag {
+        return Err(chord_error(format!("duplicate modifier \"{name}\"")));
+    }
+    *flag = true;
+    Ok(())
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value.filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn valid_mode(mode: &str) -> bool {
+    let (size, refresh) = match mode.split_once('@') {
+        Some((size, refresh)) => (size, Some(refresh)),
+        None => (mode, None),
+    };
+    let Some((width, height)) = size.split_once('x') else {
+        return false;
+    };
+    let positive = |text: &str| {
+        !text.is_empty()
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && text.parse::<u32>().is_ok_and(|v| v > 0)
+    };
+    positive(width) && positive(height) && refresh.is_none_or(positive)
+}
+
+fn parse_position(position: &str) -> Option<(i32, i32)> {
+    let (x, y) = position.split_once(',')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foxycat_config::{LoadOptions, Severity, load};
+
+    #[test]
+    fn defaults_match_spec() {
+        let config = WmConfig::default();
+        assert_eq!(config.renderer, RendererChoice::Auto);
+        assert_eq!(config.input.keyboard, KeyboardConfig::default());
+        assert!(config.outputs.is_empty());
+        assert_eq!(config.keybindings.len(), KNOWN_ACTIONS.len());
+        for (action, chord) in DEFAULT_KEYBINDINGS {
+            assert_eq!(
+                config.keybindings.get(action).map(String::as_str),
+                Some(chord)
+            );
+        }
+        assert!(config.validate().is_empty());
+    }
+
+    #[test]
+    fn resolves_keyboard_explicit_and_explicit_overrides() {
+        let mut config = WmConfig::default();
+        config.input.keyboard = KeyboardConfig {
+            layout: Some("jp".into()),
+            variant: Some("kana".into()),
+            options: Some("ctrl:nocaps".into()),
+        };
+        let resolved = config.resolved_keyboard();
+        assert_eq!(resolved.layout, "jp");
+        assert_eq!(resolved.variant, "kana");
+        assert_eq!(resolved.options.as_deref(), Some("ctrl:nocaps"));
+    }
+
+    #[test]
+    fn parses_valid_chords() {
+        let chord = parse_chord("Super+Shift+Return").unwrap();
+        assert!(chord.modifiers.super_key && chord.modifiers.shift);
+        assert!(!chord.modifiers.ctrl && !chord.modifiers.alt);
+        assert_eq!(chord.key, "Return");
+        assert_eq!(chord.normalized(), "Super+Shift+Return");
+
+        let lower = parse_chord("ctrl+alt+1").unwrap();
+        assert_eq!(lower.normalized(), "Ctrl+Alt+1");
+        assert_eq!(
+            parse_chord("Shift+Super+Alt+Ctrl+Page_Down")
+                .unwrap()
+                .normalized(),
+            "Super+Ctrl+Alt+Shift+Page_Down"
+        );
+        assert_eq!(parse_chord("Super+Space").unwrap().key, "Space");
+    }
+
+    #[test]
+    fn rejects_invalid_chords() {
+        for invalid in [
+            "",
+            "A",
+            "Shift+A",
+            "Super",
+            "Super+",
+            "+A",
+            "Super+Ctrl+",
+            "Meta+A",
+            "Super+Super+A",
+            "Super+ A",
+            "Super+A B",
+        ] {
+            assert!(
+                parse_chord(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_reports_duplicate_chords_as_errors() {
+        let mut config = WmConfig::default();
+        config
+            .keybindings
+            .insert("spawn_files".into(), "Super+Return".into());
+        let issues = config.validate();
+        assert!(
+            issues.iter().any(|issue| issue.severity == Severity::Error
+                && issue.message.contains("duplicate chord"))
+        );
+    }
+
+    #[test]
+    fn validation_reports_unknown_actions_as_warnings_and_disabled_as_ok() {
+        let mut config = WmConfig::default();
+        config
+            .keybindings
+            .insert("launch_rocket".into(), "Super+R".into());
+        config.keybindings.insert("spawn_files".into(), "".into());
+        let issues = config.validate();
+        let warnings: Vec<_> = issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Warning)
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0].key_path.as_deref(),
+            Some("keybindings.launch_rocket")
+        );
+        assert!(warnings[0].message.contains("unknown action"));
+        assert!(!issues.iter().any(|issue| issue.severity == Severity::Error));
+    }
+
+    #[test]
+    fn validation_reports_invalid_chord_and_bad_outputs() {
+        let mut config = WmConfig::default();
+        config
+            .keybindings
+            .insert("spawn_terminal".into(), "Shift+Return".into());
+        config.outputs.insert(
+            "DP-1".into(),
+            OutputConfig {
+                scale: Some(0.0),
+                position: Some("left".into()),
+                mode: Some("FHD".into()),
+                primary: Some(true),
+                ..Default::default()
+            },
+        );
+        config.outputs.insert(
+            "HDMI-A-1".into(),
+            OutputConfig {
+                primary: Some(true),
+                ..Default::default()
+            },
+        );
+        let issues = config.validate();
+        let errors: Vec<_> = issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .collect();
+        let paths: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| e.key_path.as_deref())
+            .collect();
+        assert!(paths.contains(&"keybindings.spawn_terminal"), "{paths:?}");
+        assert!(paths.contains(&"outputs.DP-1.scale"), "{paths:?}");
+        assert!(paths.contains(&"outputs.DP-1.position"), "{paths:?}");
+        assert!(paths.contains(&"outputs.DP-1.mode"), "{paths:?}");
+        assert!(paths.contains(&"outputs"), "{paths:?}");
+    }
+
+    #[test]
+    fn valid_output_settings_pass_validation() {
+        let mut config = WmConfig::default();
+        config.outputs.insert(
+            "DP-1".into(),
+            OutputConfig {
+                enabled: Some(true),
+                mode: Some("1920x1080@60".into()),
+                position: Some("-1920,0".into()),
+                scale: Some(1.5),
+                rotation: Some(RotationChoice::Normal),
+                primary: Some(true),
+            },
+        );
+        config.outputs.insert(
+            "HDMI-A-1".into(),
+            OutputConfig {
+                mode: Some("2560x1440".into()),
+                primary: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(config.validate().is_empty());
+    }
+
+    #[test]
+    fn loads_through_foxycat_config_with_overrides_warnings_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("xdg/foxycat")).unwrap();
+        std::fs::write(
+            root.join("etc/wm.toml"),
+            "[input.keyboard]\nlayout = \"us\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("xdg/foxycat/wm.toml"),
+            "[input.keyboard]\nlayout = \"jp\"\nvariant = \"kana\"\n[keybindings]\nspawn_terminal = \"Super+Shift+T\"\nmystery_action = \"Super+M\"\n[outputs.\"DP-1\"]\nscale = 2.0\n",
+        )
+        .unwrap();
+        let options = LoadOptions::new(Component::Wm)
+            .with_system_dir(root.join("etc"))
+            .with_user_config_dir(root.join("xdg/foxycat"));
+        let loaded = load::<WmConfig>(&options);
+        assert!(!loaded.used_defaults);
+        assert_eq!(loaded.config.input.keyboard.layout.as_deref(), Some("jp"));
+        assert_eq!(
+            loaded.config.input.keyboard.variant.as_deref(),
+            Some("kana")
+        );
+        assert_eq!(
+            loaded
+                .config
+                .keybindings
+                .get("spawn_terminal")
+                .map(String::as_str),
+            Some("Super+Shift+T")
+        );
+        assert_eq!(loaded.config.outputs["DP-1"].scale, Some(2.0));
+        assert_eq!(loaded.warnings().count(), 1);
+        let warning = loaded.warnings().next().unwrap();
+        assert_eq!(
+            warning.key_path.as_deref(),
+            Some("keybindings.mystery_action")
+        );
+        assert_eq!(loaded.errors().count(), 0);
+
+        // Invalid chord in user config -> validation error + default fallback.
+        std::fs::write(
+            root.join("xdg/foxycat/wm.toml"),
+            "[keybindings]\nspawn_terminal = \"Shift+Return\"\n",
+        )
+        .unwrap();
+        let loaded = load::<WmConfig>(&options);
+        assert!(loaded.used_defaults);
+        assert_eq!(loaded.config, WmConfig::default());
+        let error = loaded.errors().next().unwrap();
+        assert_eq!(
+            error.key_path.as_deref(),
+            Some("keybindings.spawn_terminal")
+        );
+        assert_eq!(
+            error.source.as_deref(),
+            Some(root.join("xdg/foxycat/wm.toml").as_path())
+        );
+    }
+}
