@@ -261,6 +261,86 @@ impl Chord {
         parts.push(&self.key);
         parts.join("+")
     }
+
+    /// Returns true when `modifiers` and any raw keysym name match this chord
+    /// (keysym names are matched ASCII case-insensitively because xkbcommon's
+    /// raw keysym for letter keys is lowercase, e.g. `e` for `Super+E`).
+    pub fn matches(&self, modifiers: Modifiers, key_names: &[String]) -> bool {
+        self.modifiers == modifiers
+            && key_names
+                .iter()
+                .any(|name| self.key.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Executable keybinding actions (`SPEC-WM-001` FR-WM-020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    SpawnTerminal,
+    SpawnFiles,
+    ToggleLauncher,
+    LockSession,
+    CycleNextWindow,
+    CyclePrevWindow,
+    CloseWindow,
+    WorkspaceNext,
+    WorkspacePrev,
+    MoveWindowToNextWorkspace,
+    MoveWindowToPrevWorkspace,
+    SnapLeft,
+    SnapRight,
+    ToggleMaximize,
+    RestoreOrMinimize,
+}
+
+impl KeyAction {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "spawn_terminal" => Self::SpawnTerminal,
+            "spawn_files" => Self::SpawnFiles,
+            "toggle_launcher" => Self::ToggleLauncher,
+            "lock_session" => Self::LockSession,
+            "cycle_next_window" => Self::CycleNextWindow,
+            "cycle_prev_window" => Self::CyclePrevWindow,
+            "close_window" => Self::CloseWindow,
+            "workspace_next" => Self::WorkspaceNext,
+            "workspace_prev" => Self::WorkspacePrev,
+            "move_window_to_next_workspace" => Self::MoveWindowToNextWorkspace,
+            "move_window_to_prev_workspace" => Self::MoveWindowToPrevWorkspace,
+            "snap_left" => Self::SnapLeft,
+            "snap_right" => Self::SnapRight,
+            "toggle_maximize" => Self::ToggleMaximize,
+            "restore_or_minimize" => Self::RestoreOrMinimize,
+            _ => return None,
+        })
+    }
+}
+
+/// A validated chord bound to an executable action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledKeybinding {
+    pub chord: Chord,
+    pub action: KeyAction,
+}
+
+impl WmConfig {
+    /// Compiles valid, enabled, known keybindings into executable chords.
+    /// Invalid/unknown entries are skipped (validation reports them).
+    pub fn compiled_keybindings(&self) -> Vec<CompiledKeybinding> {
+        let mut compiled = Vec::new();
+        for (name, chord_text) in &self.keybindings {
+            let Some(action) = KeyAction::from_name(name) else {
+                continue;
+            };
+            if chord_text.is_empty() {
+                continue;
+            }
+            if let Ok(chord) = parse_chord(chord_text) {
+                compiled.push(CompiledKeybinding { chord, action });
+            }
+        }
+        compiled
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,6 +508,62 @@ mod tests {
                 "{invalid:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn every_known_action_compiles_with_defaults() {
+        for name in KNOWN_ACTIONS {
+            assert!(
+                KeyAction::from_name(name).is_some(),
+                "{name} mapping missing"
+            );
+        }
+        assert!(KeyAction::from_name("warp_drive").is_none());
+        let compiled = WmConfig::default().compiled_keybindings();
+        assert_eq!(compiled.len(), KNOWN_ACTIONS.len());
+        let has = |action: KeyAction, expected: &str| {
+            compiled
+                .iter()
+                .any(|binding| binding.action == action && binding.chord.normalized() == expected)
+        };
+        assert!(has(KeyAction::SpawnTerminal, "Super+Return"));
+        assert!(has(KeyAction::ToggleLauncher, "Super+Space"));
+        assert!(has(KeyAction::LockSession, "Super+L"));
+        assert!(has(KeyAction::CyclePrevWindow, "Alt+Shift+Tab"));
+        assert!(has(KeyAction::WorkspaceNext, "Super+Page_Down"));
+        assert!(has(KeyAction::RestoreOrMinimize, "Super+Down"));
+
+        // Disabled and unknown actions are skipped when compiling.
+        let mut config = WmConfig::default();
+        config.keybindings.insert("spawn_files".into(), "".into());
+        config
+            .keybindings
+            .insert("mystery".into(), "Super+M".into());
+        let compiled = config.compiled_keybindings();
+        assert_eq!(compiled.len(), KNOWN_ACTIONS.len() - 1);
+        assert!(
+            !compiled
+                .iter()
+                .any(|binding| binding.action == KeyAction::SpawnFiles)
+        );
+    }
+
+    #[test]
+    fn chord_matching_is_case_insensitive_for_keysym_names() {
+        let chord = parse_chord("Super+E").unwrap();
+        let mods = Modifiers {
+            super_key: true,
+            ..Default::default()
+        };
+        assert!(chord.matches(mods, &["e".to_owned()]));
+        assert!(chord.matches(mods, &["E".to_owned()]));
+        assert!(!chord.matches(mods, &["r".to_owned()]));
+        let other_mods = Modifiers {
+            super_key: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(!chord.matches(other_mods, &["e".to_owned()]));
     }
 
     #[test]
