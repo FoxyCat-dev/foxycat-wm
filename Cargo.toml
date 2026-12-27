@@ -1,0 +1,18 @@
+[package]
+name = "foxycat-wm"
+description = "FoxyCat Wayland compositor and window manager built on Smithay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/FoxyCat-dev/foxycat-wm"
+publish = false
+
+[dependencies]
+bitflags = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.smithay]
+version = "0.7.1"
+default-features = false
+features = ["backend_winit", "wayland_frontend", "desktop"]
