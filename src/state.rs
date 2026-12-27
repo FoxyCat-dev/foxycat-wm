@@ -106,6 +106,10 @@ pub struct FoxycatWm {
     ipc_handle: Option<ServerHandle>,
     _ipc_server: Option<IpcServer>,
 
+    // Keep the active backend runtime (for example the udev renderer state)
+    // alive for the lifetime of the compositor.
+    pub(crate) backend_runtime: Option<Box<dyn std::any::Any>>,
+
     // Smithay protocol state
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -221,6 +225,7 @@ impl FoxycatWm {
             ipc_handle,
             _ipc_server: ipc_server,
             socket_name,
+            backend_runtime: None,
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -346,16 +351,174 @@ impl FoxycatWm {
     // ---------------------------------------------------------------------
 
     pub fn ipc_upsert_output(&self, width: i32, height: i32) {
+        self.ipc_upsert_output_info(IpcOutputInfo {
+            id: 1,
+            name: "winit".to_owned(),
+            primary: true,
+            logical_width: width.max(0) as u32,
+            logical_height: height.max(0) as u32,
+            scale: 1.0,
+        });
+    }
+
+    pub fn ipc_upsert_output_info(&self, info: IpcOutputInfo) {
         if let Some(handle) = &self.ipc_handle {
-            handle.upsert_output(IpcOutputInfo {
-                id: 1,
-                name: "winit".to_owned(),
-                primary: true,
-                logical_width: width.max(0) as u32,
-                logical_height: height.max(0) as u32,
-                scale: 1.0,
-            });
+            handle.upsert_output(info);
         }
+    }
+
+    pub fn ipc_remove_output_id(&self, id: u64) {
+        if let Some(handle) = &self.ipc_handle {
+            handle.remove_output(id);
+        }
+    }
+
+    fn output_work_area(&self, output: &Output) -> Option<Rectangle<i32, Logical>> {
+        let geometry = self.space.output_geometry(output)?;
+        let zone = layer_map_for_output(output).non_exclusive_zone();
+        Some(Rectangle::new(geometry.loc + zone.loc, zone.size))
+    }
+
+    fn work_area(&self) -> Option<Rectangle<i32, Logical>> {
+        let output = self.space.outputs().next()?.clone();
+        self.output_work_area(&output)
+    }
+
+    fn work_area_for_window(&self, window: &ManagedWindow) -> Option<Rectangle<i32, Logical>> {
+        let frame = self.space.element_geometry(window)?;
+        let output = self
+            .space
+            .outputs()
+            .find(|output| {
+                self.space
+                    .output_geometry(output)
+                    .is_some_and(|geometry| geometry.overlaps(frame))
+            })
+            .cloned();
+        match output {
+            Some(output) => self.output_work_area(&output),
+            None => self.work_area(),
+        }
+    }
+
+    fn output_under_pointer(&self) -> Option<Output> {
+        if let Some(pointer) = self.seat.get_pointer() {
+            let position = pointer.current_location();
+            if let Some(output) = self.space.outputs().find(|output| {
+                self.space
+                    .output_geometry(output)
+                    .is_some_and(|geometry| geometry.to_f64().contains(position))
+            }) {
+                return Some(output.clone());
+            }
+        }
+        self.space.outputs().next().cloned()
+    }
+
+    pub(crate) fn output_bounds(&self) -> Option<Rectangle<i32, Logical>> {
+        self.space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output))
+            .reduce(|a, b| a.merge(b))
+    }
+
+    /// Moves windows located on `removed` output onto a remaining output.
+    /// Must be called before `Space::unmap_output` removes the output.
+    pub(crate) fn relocate_windows_from_output(&mut self, removed: &Output) {
+        let Some(removed_geometry) = removed.current_mode().map(|mode| {
+            let transform = removed.current_transform();
+            let scale = removed.current_scale().fractional_scale();
+            let location = removed.current_location();
+            Rectangle::new(
+                location,
+                transform
+                    .transform_size(mode.size)
+                    .to_f64()
+                    .to_logical(scale)
+                    .to_i32_ceil(),
+            )
+        }) else {
+            return;
+        };
+        let Some(target) = self
+            .space
+            .outputs()
+            .find(|output| *output != removed)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(target_area) = self
+            .output_work_area(&target)
+            .or_else(|| self.space.output_geometry(&target))
+        else {
+            return;
+        };
+
+        let mut moved = Vec::new();
+        for entry in &self.toplevels {
+            let frame = Rectangle::new(entry.location, entry.window.frame_size());
+            let center = Point::from((
+                frame.loc.x + frame.size.w / 2,
+                frame.loc.y + frame.size.h / 2,
+            ));
+            if !removed_geometry.contains(center) && !removed_geometry.overlaps(frame) {
+                continue;
+            }
+            moved.push((entry.id, entry.window.clone(), entry.layout));
+        }
+        if moved.is_empty() {
+            return;
+        }
+        for (index, (id, window, layout)) in moved.into_iter().enumerate() {
+            let offset_x = (index as i32 % 6) * 32;
+            let offset_y = (index as i32 % 4) * 32;
+            let frame_size = window.frame_size();
+            let max_x =
+                (target_area.loc.x + target_area.size.w - frame_size.w).max(target_area.loc.x);
+            let max_y =
+                (target_area.loc.y + target_area.size.h - frame_size.h).max(target_area.loc.y);
+            let new_location = Point::from((
+                (target_area.loc.x + 40 + offset_x).clamp(target_area.loc.x, max_x),
+                (target_area.loc.y + 40 + offset_y).clamp(target_area.loc.y, max_y),
+            ));
+            if let Some(entry) = self.toplevels.iter_mut().find(|entry| entry.id == id) {
+                entry.location = new_location;
+            }
+            let mapped = self.space.element_location(&window).is_some();
+            if mapped {
+                self.space.map_element(window.clone(), new_location, false);
+            }
+            match layout {
+                WindowLayout::Floating => {}
+                WindowLayout::Maximized => {
+                    if let Some(entry) = self.toplevels.iter_mut().find(|entry| entry.id == id) {
+                        entry.layout = WindowLayout::Maximized;
+                    }
+                    self.configure_layout(
+                        id,
+                        WindowLayout::Maximized,
+                        Some(target_area.loc),
+                        Some(target_area.size),
+                    );
+                }
+                WindowLayout::SnappedLeft | WindowLayout::SnappedRight => {
+                    let half = (target_area.size.w / 2).max(1);
+                    let left = matches!(layout, WindowLayout::SnappedLeft);
+                    let location = if left {
+                        target_area.loc
+                    } else {
+                        Point::from((target_area.loc.x + half, target_area.loc.y))
+                    };
+                    let size = Size::from((half, target_area.size.h));
+                    if let Some(entry) = self.toplevels.iter_mut().find(|entry| entry.id == id) {
+                        entry.layout = layout;
+                    }
+                    self.configure_layout(id, layout, Some(location), Some(size));
+                }
+            }
+        }
+        self.sync_toplevel_locations();
     }
 
     fn apply_workspace_diff(&self, diff: &WorkspaceDiff) {
@@ -404,7 +567,16 @@ impl FoxycatWm {
 
     fn next_window_location(&self) -> Point<i32, Logical> {
         let index = self.next_toplevel_id.saturating_sub(1) as i32;
-        Point::from((80 + (index % 6) * 32, 60 + (index % 4) * 32))
+        let base = self
+            .output_under_pointer()
+            .and_then(|output| self.output_work_area(&output))
+            .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1280, 700).into()));
+        let max_x = base.loc.x + (base.size.w - 200).max(0);
+        let max_y = base.loc.y + (base.size.h - 150).max(0);
+        Point::from((
+            (base.loc.x + 80 + (index % 6) * 32).clamp(base.loc.x, max_x),
+            (base.loc.y + 60 + (index % 4) * 32).clamp(base.loc.y, max_y),
+        ))
     }
 
     pub(crate) fn register_toplevel(&mut self, surface: XdgToplevelSurface) {
@@ -831,13 +1003,6 @@ impl FoxycatWm {
         self.set_focus_by_id(Some(id), serial);
     }
 
-    fn work_area(&self) -> Option<Rectangle<i32, Logical>> {
-        let output = self.space.outputs().next()?.clone();
-        let geometry = self.space.output_geometry(&output)?;
-        let zone = layer_map_for_output(&output).non_exclusive_zone();
-        Some(Rectangle::new(geometry.loc + zone.loc, zone.size))
-    }
-
     fn configure_layout(
         &mut self,
         id: u64,
@@ -911,7 +1076,7 @@ impl FoxycatWm {
         if self.toplevels[index].restore_location.is_none() {
             self.toplevels[index].restore_location = Some(current);
         }
-        let Some(area) = self.work_area() else {
+        let Some(area) = self.work_area_for_window(&self.toplevels[index].window) else {
             return;
         };
         self.toplevels[index].layout = WindowLayout::Maximized;
@@ -944,7 +1109,7 @@ impl FoxycatWm {
             let current = self.toplevels[index].location;
             self.toplevels[index].restore_location = Some(current);
         }
-        let Some(area) = self.work_area() else {
+        let Some(area) = self.work_area_for_window(&self.toplevels[index].window) else {
             return;
         };
         let half = (area.size.w / 2).max(1);

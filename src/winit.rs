@@ -93,14 +93,18 @@ pub fn init_winit(
                     }
                     backend.submit(Some(&[damage])).unwrap();
 
+                    let now = state.start_time.elapsed();
                     state.space.elements().for_each(|window| {
-                        window.send_frame(
-                            &output,
-                            state.start_time.elapsed(),
-                            Some(Duration::ZERO),
-                            |_, _| Some(output.clone()),
-                        )
+                        window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                            Some(output.clone())
+                        })
                     });
+                    let layers: Vec<_> = layer_map_for_output(&output).layers().cloned().collect();
+                    for layer in layers {
+                        layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                            Some(output.clone())
+                        });
+                    }
 
                     state.space.refresh();
                     state.popups.cleanup();

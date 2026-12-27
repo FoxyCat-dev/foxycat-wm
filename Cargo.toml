@@ -12,13 +12,27 @@ bitflags = "2"
 fontdb = "0.24"
 fontdue = "0.9"
 serde = { version = "1", features = ["derive"] }
+smithay-drm-extras = { version = "0.1", default-features = false }
+thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dependencies.smithay]
 version = "0.7.1"
 default-features = false
-features = ["backend_winit", "wayland_frontend", "desktop"]
+features = [
+    "backend_winit",
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "renderer_gl",
+    "renderer_pixman",
+    "wayland_frontend",
+    "desktop",
+]
 
 # Shared crates consumed via pinned git revision (SPEC-COMMON-001 FR-COMMON-023).
 [dependencies.foxycat-config]
