@@ -323,6 +323,46 @@ pub struct CompiledKeybinding {
     pub action: KeyAction,
 }
 
+/// Planned result of a live `SIGHUP` configuration reload (`FR-WM-024`).
+#[derive(Debug, Clone)]
+pub struct ReloadPlan {
+    /// Effective configuration after applying live sections while keeping
+    /// runtime-only sections (`renderer`, `outputs.*`) at their current values.
+    pub effective: WmConfig,
+    /// Resolved keyboard settings from the reloaded configuration.
+    pub keyboard: ResolvedKeyboard,
+    pub keyboard_changed: bool,
+    pub renderer_changed: bool,
+    pub outputs_changed: bool,
+    pub applied_keybindings: usize,
+}
+
+impl WmConfig {
+    /// Plans a live reload per FR-WM-024: applies `input.keyboard` and
+    /// `keybindings`, keeps `renderer` and `outputs` from `current`, and
+    /// reports differences for the non-live sections.
+    pub fn plan_reload(current: &Self, reloaded: &Self) -> ReloadPlan {
+        let keyboard = reloaded.resolved_keyboard();
+        let keyboard_changed = current.resolved_keyboard() != keyboard;
+        let renderer_changed = current.renderer != reloaded.renderer;
+        let outputs_changed = current.outputs != reloaded.outputs;
+
+        let mut effective = current.clone();
+        effective.input = reloaded.input.clone();
+        effective.keybindings = reloaded.keybindings.clone();
+        let applied_keybindings = effective.compiled_keybindings().len();
+
+        ReloadPlan {
+            effective,
+            keyboard,
+            keyboard_changed,
+            renderer_changed,
+            outputs_changed,
+            applied_keybindings,
+        }
+    }
+}
+
 impl WmConfig {
     /// Compiles valid, enabled, known keybindings into executable chords.
     /// Invalid/unknown entries are skipped (validation reports them).
@@ -732,5 +772,120 @@ mod tests {
             error.source.as_deref(),
             Some(root.join("xdg/foxycat/wm.toml").as_path())
         );
+    }
+
+    /// REQ: FR-WM-024 — valid reload applies keybindings and keyboard settings
+    /// live while preserving renderer and outputs and reporting their changes.
+    #[test]
+    fn reload_plan_applies_live_sections_and_preserves_runtime_only() {
+        let mut current = WmConfig {
+            renderer: RendererChoice::Gl,
+            input: InputConfig {
+                keyboard: KeyboardConfig {
+                    layout: Some("us".into()),
+                    variant: Some("basic".into()),
+                    options: None,
+                },
+            },
+            ..Default::default()
+        };
+        current.outputs.insert(
+            "DP-1".into(),
+            OutputConfig {
+                enabled: Some(true),
+                mode: Some("1920x1080@60".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut reloaded = current.clone();
+        reloaded.renderer = RendererChoice::Pixman;
+        reloaded.outputs.clear();
+        reloaded.outputs.insert(
+            "HDMI-A-1".into(),
+            OutputConfig {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        reloaded.input.keyboard = KeyboardConfig {
+            layout: Some("jp".into()),
+            variant: Some("kana".into()),
+            options: Some("ctrl:nocaps".into()),
+        };
+        reloaded
+            .keybindings
+            .insert("spawn_terminal".into(), "Super+Shift+T".into());
+
+        let plan = WmConfig::plan_reload(&current, &reloaded);
+        assert!(plan.keyboard_changed);
+        assert!(plan.renderer_changed);
+        assert!(plan.outputs_changed);
+        assert_eq!(plan.keyboard.layout, "jp");
+        assert_eq!(plan.keyboard.variant, "kana");
+        assert_eq!(plan.effective.input.keyboard, reloaded.input.keyboard);
+        assert_eq!(
+            plan.effective
+                .keybindings
+                .get("spawn_terminal")
+                .map(String::as_str),
+            Some("Super+Shift+T")
+        );
+        assert_eq!(plan.effective.keybindings, reloaded.keybindings);
+        assert_eq!(
+            plan.applied_keybindings,
+            reloaded.compiled_keybindings().len()
+        );
+        assert_eq!(plan.effective.renderer, RendererChoice::Gl);
+        assert_eq!(plan.effective.outputs, current.outputs);
+    }
+
+    /// REQ: FR-WM-024 — invalid reloaded configuration falls back to built-in
+    /// defaults for live settings, keeps non-live runtime values, and reports
+    /// diagnostics/errors without ending the compositor.
+    #[test]
+    fn reload_plan_uses_built_in_defaults_for_invalid_reloaded_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wm.toml");
+        std::fs::write(&path, "[keybindings]\nspawn_terminal = \"Shift+Return\"\n").unwrap();
+        let options = LoadOptions::new(Component::Wm).with_config_override(&path);
+        let loaded = load::<WmConfig>(&options);
+        assert!(loaded.used_defaults);
+        assert!(loaded.has_errors());
+        assert_eq!(loaded.config, WmConfig::default());
+
+        let default_layout = WmConfig::default().resolved_keyboard().layout;
+        let current_layout = if default_layout == "us" { "jp" } else { "us" };
+        let mut current = WmConfig {
+            renderer: RendererChoice::Gl,
+            input: InputConfig {
+                keyboard: KeyboardConfig {
+                    layout: Some(current_layout.into()),
+                    variant: Some("basic".into()),
+                    options: None,
+                },
+            },
+            ..Default::default()
+        };
+        current.outputs.insert(
+            "DP-1".into(),
+            OutputConfig {
+                primary: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let plan = WmConfig::plan_reload(&current, &loaded.config);
+        assert!(plan.keyboard_changed);
+        assert!(plan.renderer_changed);
+        assert!(plan.outputs_changed);
+        assert_eq!(plan.effective.input.keyboard, KeyboardConfig::default());
+        assert_eq!(plan.effective.keybindings, WmConfig::default().keybindings);
+        assert_eq!(
+            plan.applied_keybindings,
+            WmConfig::default().compiled_keybindings().len()
+        );
+        assert_eq!(plan.effective.renderer, RendererChoice::Gl);
+        assert_eq!(plan.effective.outputs, current.outputs);
     }
 }

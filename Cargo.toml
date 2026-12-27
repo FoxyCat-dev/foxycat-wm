@@ -9,8 +9,10 @@ publish = false
 
 [dependencies]
 bitflags = "2"
+calloop = { version = "0.14", features = ["signals"] }
 fontdb = "0.24"
 fontdue = "0.9"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 smithay-drm-extras = { version = "0.1", default-features = false }
 thiserror = "2"

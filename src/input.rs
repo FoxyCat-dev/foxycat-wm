@@ -5,7 +5,7 @@ use smithay::{
     },
     input::{
         keyboard::{FilterResult, xkb},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     utils::SERIAL_COUNTER,
 };
@@ -64,6 +64,8 @@ impl FoxycatWm {
                 }
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.surface_under(pos);
+                let relative_focus = under.clone();
+                let utime = event.time();
                 pointer.motion(
                     self,
                     under,
@@ -73,23 +75,35 @@ impl FoxycatWm {
                         time: event.time() as u32,
                     },
                 );
+                pointer.relative_motion(
+                    self,
+                    relative_focus,
+                    &RelativeMotionEvent {
+                        delta: event.delta(),
+                        delta_unaccel: event.delta_unaccel(),
+                        utime,
+                    },
+                );
                 pointer.frame(self);
                 if !pointer.is_grabbed() {
                     self.update_decoration_hover(pos);
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
+                let pointer = self.seat.get_pointer().unwrap();
+                let current = pointer.current_location();
                 let output = self.space.outputs().next().unwrap();
 
                 let output_geo = self.space.output_geometry(output).unwrap();
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let delta = pos - current;
+                let utime = event.time();
 
                 let serial = SERIAL_COUNTER.next_serial();
 
-                let pointer = self.seat.get_pointer().unwrap();
-
                 let under = self.surface_under(pos);
+                let relative_focus = under.clone();
 
                 pointer.motion(
                     self,
@@ -98,6 +112,15 @@ impl FoxycatWm {
                         location: pos,
                         serial,
                         time: event.time() as u32,
+                    },
+                );
+                pointer.relative_motion(
+                    self,
+                    relative_focus,
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: delta,
+                        utime,
                     },
                 );
                 pointer.frame(self);

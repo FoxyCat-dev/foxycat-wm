@@ -118,6 +118,12 @@ impl FoxycatWm {
         };
         let mut child = ProcessCommand::new(&program);
         child.args(&args);
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(
+                &mut child,
+                crate::unblock_sighup_in_child,
+            );
+        }
         match child.spawn() {
             Ok(child) => {
                 eprintln!("foxycat-wm: spawned {:?} (pid {})", program, child.id());
