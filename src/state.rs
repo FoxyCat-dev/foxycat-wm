@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{
-            EventLoop, Interest, LoopSignal, Mode, PostAction,
+            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction,
             channel::{Event as ChannelEvent, channel},
             generic::Generic,
         },
@@ -35,7 +35,7 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState, with_states},
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
-        selection::data_device::DataDeviceState,
+        selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::{
             wlr_layer::{
                 Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure,
@@ -49,11 +49,16 @@ use smithay::{
         shm::ShmState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
+        xdg_activation::XdgActivationState,
+        xwayland_keyboard_grab::XWaylandKeyboardGrabState,
+        xwayland_shell::XWaylandShellState,
     },
+    xwayland::X11Wm,
 };
 
 use crate::config::{CompiledKeybinding, KeyAction, Modifiers, WmConfig};
 use crate::decorations::{DecorationButton, Decorations, FrameHit};
+use crate::focus::FocusTarget;
 use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::ipc_bridge::{IpcCommandRequest, WmIpcHandler};
 use crate::window::ManagedWindow;
@@ -79,6 +84,7 @@ pub struct ToplevelEntry {
     /// coordinates. For CSD-only windows this equals the content origin.
     pub location: Point<i32, Logical>,
     pub restore_location: Option<Point<i32, Logical>>,
+    pub restore_size: Option<Size<i32, Logical>>,
     pub layout: WindowLayout,
 }
 
@@ -89,6 +95,7 @@ pub struct FoxycatWm {
 
     pub space: Space<ManagedWindow>,
     pub loop_signal: LoopSignal,
+    pub(crate) loop_handle: LoopHandle<'static, FoxycatWm>,
 
     // Window-management state
     pub config: WmConfig,
@@ -101,9 +108,15 @@ pub struct FoxycatWm {
     next_toplevel_id: u64,
     decorations: Arc<Decorations>,
     last_titlebar_click: Option<(u64, u32, Point<f64, Logical>)>,
+    pub(crate) override_windows: HashMap<u32, ManagedWindow>,
+
+    // XWayland state
+    pub(crate) xwm: Option<X11Wm>,
+    pub xdisplay: Option<u32>,
+    pub(crate) pending_command: Option<(OsString, Vec<OsString>)>,
 
     // IPC integration
-    ipc_handle: Option<ServerHandle>,
+    pub(crate) ipc_handle: Option<ServerHandle>,
     _ipc_server: Option<IpcServer>,
 
     // Keep the active backend runtime (for example the udev renderer state)
@@ -114,20 +127,24 @@ pub struct FoxycatWm {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    pub xdg_activation_state: XdgActivationState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     pub viewporter_state: ViewporterState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<FoxycatWm>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
     pub pointer_constraints_state: PointerConstraintsState,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
     pub popups: PopupManager,
 
     pub seat: Seat<Self>,
 }
 
 impl FoxycatWm {
-    pub fn new(event_loop: &mut EventLoop<Self>, display: Display<Self>) -> Self {
+    pub fn new(event_loop: &mut EventLoop<'static, Self>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
         let loaded = load_and_log::<WmConfig>(&LoadOptions::for_schema::<WmConfig>());
         let config = loaded.config;
@@ -146,13 +163,17 @@ impl FoxycatWm {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let popups = PopupManager::default();
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
+        let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
@@ -205,6 +226,7 @@ impl FoxycatWm {
 
         let socket_name = Self::init_wayland_listener(display, event_loop);
         let loop_signal = event_loop.get_signal();
+        let loop_handle = event_loop.handle();
         let decorations = Arc::new(Decorations::new(foxycat_theme::Theme::default()));
 
         Self {
@@ -212,6 +234,7 @@ impl FoxycatWm {
             display_handle: dh,
             space,
             loop_signal,
+            loop_handle,
             config,
             workspaces,
             toplevels: Vec::new(),
@@ -222,6 +245,10 @@ impl FoxycatWm {
             next_toplevel_id: 1,
             decorations,
             last_titlebar_click: None,
+            override_windows: HashMap::new(),
+            xwm: None,
+            xdisplay: None,
+            pending_command: None,
             ipc_handle,
             _ipc_server: ipc_server,
             socket_name,
@@ -229,13 +256,17 @@ impl FoxycatWm {
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
+            xdg_activation_state,
             layer_shell_state,
             shm_state,
             viewporter_state,
             output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
             pointer_constraints_state,
+            xwayland_shell_state,
+            xwayland_keyboard_grab_state,
             popups,
             seat,
         }
@@ -296,16 +327,22 @@ impl FoxycatWm {
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
-    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         let (window, origin) = self.space.element_under(pos)?;
         let local = pos - origin.to_f64();
         let hit = window.hit_test(local);
         if hit != FrameHit::Content {
             return None;
         }
+        if let Some(x11) = window.x11_surface() {
+            x11.wl_surface()?;
+            let content_origin =
+                Point::from((origin.x, origin.y + window.titlebar_height())).to_f64();
+            return Some((FocusTarget::X11Surface(x11.clone()), content_origin));
+        }
         window
             .surface_under_content(local)
-            .map(|(surface, point)| (surface, (point + origin).to_f64()))
+            .map(|(surface, point)| (FocusTarget::WlSurface(surface), (point + origin).to_f64()))
     }
 
     /// Updates hovered decoration buttons for pointer motion.
@@ -343,6 +380,20 @@ impl FoxycatWm {
             .find(|entry| entry.window == *window)
         {
             entry.location = location;
+        }
+        if let Some(x11) = window.x11_surface() {
+            let titlebar = window.titlebar_height();
+            let content_location = Point::from((location.x, location.y + titlebar));
+            let content_size = window.content_size();
+            if let Err(error) = x11.configure(Some(Rectangle::new(content_location, content_size)))
+            {
+                tracing::warn!(
+                    ?error,
+                    window = x11.window_id(),
+                    "failed to configure X11 move"
+                );
+            }
+            window.sync_content_size();
         }
     }
 
@@ -384,7 +435,10 @@ impl FoxycatWm {
         self.output_work_area(&output)
     }
 
-    fn work_area_for_window(&self, window: &ManagedWindow) -> Option<Rectangle<i32, Logical>> {
+    pub(crate) fn work_area_for_window(
+        &self,
+        window: &ManagedWindow,
+    ) -> Option<Rectangle<i32, Logical>> {
         let frame = self.space.element_geometry(window)?;
         let output = self
             .space
@@ -533,6 +587,17 @@ impl FoxycatWm {
     }
 
     fn window_identity(window: &Window) -> (String, String) {
+        if let Some(x11) = window.x11_surface() {
+            let app_id = {
+                let class = x11.class();
+                if class.is_empty() {
+                    x11.instance()
+                } else {
+                    class
+                }
+            };
+            return (app_id, x11.title());
+        }
         let Some(toplevel) = window.toplevel() else {
             return (String::new(), String::new());
         };
@@ -551,7 +616,7 @@ impl FoxycatWm {
         })
     }
 
-    fn toplevel_info(entry: &ToplevelEntry) -> IpcToplevelInfo {
+    pub(crate) fn toplevel_info(entry: &ToplevelEntry) -> IpcToplevelInfo {
         let (app_id, title) = Self::window_identity(&entry.window);
         IpcToplevelInfo {
             id: entry.id,
@@ -566,17 +631,28 @@ impl FoxycatWm {
     // ---------------------------------------------------------------------
 
     fn next_window_location(&self) -> Point<i32, Logical> {
+        self.next_window_location_for_size(Size::from((200, 150)))
+    }
+
+    pub(crate) fn next_window_location_for_size(
+        &self,
+        window_size: Size<i32, Logical>,
+    ) -> Point<i32, Logical> {
         let index = self.next_toplevel_id.saturating_sub(1) as i32;
         let base = self
             .output_under_pointer()
             .and_then(|output| self.output_work_area(&output))
             .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1280, 700).into()));
-        let max_x = base.loc.x + (base.size.w - 200).max(0);
-        let max_y = base.loc.y + (base.size.h - 150).max(0);
+        let max_x = base.loc.x + (base.size.w - window_size.w).max(0);
+        let max_y = base.loc.y + (base.size.h - window_size.h).max(0);
         Point::from((
             (base.loc.x + 80 + (index % 6) * 32).clamp(base.loc.x, max_x),
             (base.loc.y + 60 + (index % 4) * 32).clamp(base.loc.y, max_y),
         ))
+    }
+
+    pub(crate) fn decorations_arc(&self) -> Arc<Decorations> {
+        self.decorations.clone()
     }
 
     pub(crate) fn register_toplevel(&mut self, surface: XdgToplevelSurface) {
@@ -584,13 +660,21 @@ impl FoxycatWm {
             Window::new_wayland_window(surface),
             self.decorations.clone(),
         );
+        let location = self.next_window_location();
+        self.insert_managed_window(window, location);
+    }
+
+    pub(crate) fn insert_managed_window(
+        &mut self,
+        window: ManagedWindow,
+        location: Point<i32, Logical>,
+    ) -> u64 {
         let id = self.next_toplevel_id;
         self.next_toplevel_id += 1;
 
         let (workspace_id, workspace_diff) = self.workspaces.window_added_to_active();
         self.apply_workspace_diff(&workspace_diff);
 
-        let location = self.next_window_location();
         self.space.map_element(window.clone(), location, false);
         let entry = ToplevelEntry {
             id,
@@ -598,6 +682,7 @@ impl FoxycatWm {
             workspace_id,
             location,
             restore_location: None,
+            restore_size: None,
             layout: WindowLayout::Floating,
         };
         let (_, title) = Self::window_identity(&entry.window);
@@ -610,6 +695,7 @@ impl FoxycatWm {
 
         let serial = SERIAL_COUNTER.next_serial();
         self.set_focus_by_id(Some(id), serial);
+        id
     }
 
     pub(crate) fn on_toplevel_identity_changed(&mut self, surface: &WlSurface) {
@@ -673,6 +759,21 @@ impl FoxycatWm {
         }) else {
             return;
         };
+        self.remove_toplevel_at(position);
+    }
+
+    pub(crate) fn remove_managed_window(&mut self, window: &ManagedWindow) {
+        let Some(position) = self
+            .toplevels
+            .iter()
+            .position(|entry| entry.window == *window)
+        else {
+            return;
+        };
+        self.remove_toplevel_at(position);
+    }
+
+    fn remove_toplevel_at(&mut self, position: usize) {
         let entry = self.toplevels.remove(position);
         self.space.unmap_elem(&entry.window);
         self.focus_history.retain(|id| *id != entry.id);
@@ -698,6 +799,37 @@ impl FoxycatWm {
         }
     }
 
+    /// Focuses and raises the managed window owning `surface`, switching to
+    /// its workspace if needed (used by xdg_activation).
+    pub(crate) fn activate_surface(&mut self, surface: &WlSurface) {
+        if let Some(entry) = self.toplevels.iter().find(|entry| {
+            entry
+                .window
+                .target_wl_surface()
+                .as_ref()
+                .is_some_and(|s| s == surface)
+        }) {
+            let id = entry.id;
+            let workspace_id = entry.workspace_id;
+            let window = entry.window.clone();
+            if workspace_id != self.workspaces.active_id() {
+                let _ = self.activate_workspace(workspace_id);
+            }
+            let serial = SERIAL_COUNTER.next_serial();
+            self.set_focus_by_id(Some(id), serial);
+            if self.space.element_location(&window).is_some() {
+                self.space.raise_element(&window, true);
+            }
+        } else if let Some(window) = self
+            .override_windows
+            .values()
+            .find(|window| window.target_wl_surface().as_ref() == Some(surface))
+            .cloned()
+        {
+            self.space.raise_element(&window, true);
+        }
+    }
+
     /// Updates keyboard focus, activated window states, and IPC focus state.
     /// Focusing a minimized toplevel restores (remaps) it when its workspace
     /// is active. Updates the MRU focus history.
@@ -709,6 +841,15 @@ impl FoxycatWm {
             if self.minimized.remove(&id) {
                 let window = self.toplevels[index].window.clone();
                 let location = self.toplevels[index].location;
+                if let Some(x11) = window.x11_surface()
+                    && let Err(error) = x11.set_suspended(false)
+                {
+                    tracing::warn!(
+                        ?error,
+                        window = x11.window_id(),
+                        "failed to unminimize X11 window"
+                    );
+                }
                 if self.toplevels[index].workspace_id == self.workspaces.active_id()
                     && self.space.element_location(&window).is_none()
                 {
@@ -716,11 +857,11 @@ impl FoxycatWm {
                 }
             }
         }
-        let focus_surface = toplevel_id.and_then(|id| {
+        let focus_target = toplevel_id.and_then(|id| {
             self.toplevels
                 .iter()
                 .find(|entry| entry.id == id)
-                .and_then(|entry| entry.window.toplevel().map(|t| t.wl_surface().clone()))
+                .and_then(|entry| entry.window.focus_target())
         });
 
         let mut changed_windows = Vec::new();
@@ -736,7 +877,7 @@ impl FoxycatWm {
             }
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, focus_surface, serial);
+            keyboard.set_focus(self, focus_target, serial);
         }
         if let Some(id) = toplevel_id {
             self.focus_history.retain(|existing| *existing != id);
@@ -848,10 +989,7 @@ impl FoxycatWm {
         let Some(entry) = self.toplevels.iter().find(|entry| entry.id == toplevel_id) else {
             return false;
         };
-        let Some(toplevel) = entry.window.toplevel() else {
-            return false;
-        };
-        toplevel.send_close();
+        entry.window.request_close();
         true
     }
 
@@ -1003,7 +1141,7 @@ impl FoxycatWm {
         self.set_focus_by_id(Some(id), serial);
     }
 
-    fn configure_layout(
+    pub(crate) fn configure_layout(
         &mut self,
         id: u64,
         layout: WindowLayout,
@@ -1016,10 +1154,42 @@ impl FoxycatWm {
         let window = self.toplevels[index].window.clone();
         // Frame target rect -> configure content size by subtracting the
         // server-side titlebar height (0 for CSD-only clients).
-        let content_size = size.map(|frame| {
-            let titlebar = window.titlebar_height();
-            Size::from((frame.w.max(1), (frame.h - titlebar).max(1)))
-        });
+        let titlebar = window.titlebar_height();
+        let content_size =
+            size.map(|frame| Size::from((frame.w.max(1), (frame.h - titlebar).max(1))));
+        if let Some(x11) = window.x11_surface() {
+            match layout {
+                WindowLayout::Floating | WindowLayout::SnappedLeft | WindowLayout::SnappedRight => {
+                    if let Err(error) = x11.set_maximized(false) {
+                        tracing::warn!(?error, "failed to unmaximize X11 window");
+                    }
+                }
+                WindowLayout::Maximized => {
+                    if let Err(error) = x11.set_maximized(true) {
+                        tracing::warn!(?error, "failed to maximize X11 window");
+                    }
+                }
+            }
+            let frame_location = location.unwrap_or(self.toplevels[index].location);
+            if location.is_some() || content_size.is_some() {
+                let content_location = Point::from((frame_location.x, frame_location.y + titlebar));
+                let target_content_size = content_size.unwrap_or_else(|| {
+                    let frame_size = window.frame_size();
+                    Size::from((frame_size.w.max(1), (frame_size.h - titlebar).max(1)))
+                });
+                if let Err(error) =
+                    x11.configure(Some(Rectangle::new(content_location, target_content_size)))
+                {
+                    tracing::warn!(?error, "failed to configure X11 window layout");
+                }
+                window.sync_content_size();
+            }
+            if location.is_some() && self.space.element_location(&window).is_some() {
+                self.space.map_element(window, frame_location, false);
+            }
+            self.toplevels[index].location = frame_location;
+            return;
+        }
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Maximized);
@@ -1055,16 +1225,26 @@ impl FoxycatWm {
         }
     }
 
-    fn restore_floating(&mut self, id: u64) {
+    pub(crate) fn restore_floating(&mut self, id: u64) {
         let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
             return;
         };
         let location = self.toplevels[index].restore_location.take();
+        let size = self.toplevels[index].restore_size.take();
         self.toplevels[index].layout = WindowLayout::Floating;
-        self.configure_layout(id, WindowLayout::Floating, location, None);
+        self.configure_layout(id, WindowLayout::Floating, location, size);
     }
 
-    fn toggle_maximize_toplevel(&mut self, id: u64) {
+    fn save_restore_geometry(&mut self, index: usize) {
+        if self.toplevels[index].restore_location.is_none() {
+            let location = self.toplevels[index].location;
+            let size = self.toplevels[index].window.frame_size();
+            self.toplevels[index].restore_location = Some(location);
+            self.toplevels[index].restore_size = Some(size);
+        }
+    }
+
+    pub(crate) fn toggle_maximize_toplevel(&mut self, id: u64) {
         let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
             return;
         };
@@ -1072,10 +1252,7 @@ impl FoxycatWm {
             self.restore_floating(id);
             return;
         }
-        let current = self.toplevels[index].location;
-        if self.toplevels[index].restore_location.is_none() {
-            self.toplevels[index].restore_location = Some(current);
-        }
+        self.save_restore_geometry(index);
         let Some(area) = self.work_area_for_window(&self.toplevels[index].window) else {
             return;
         };
@@ -1105,10 +1282,7 @@ impl FoxycatWm {
             self.restore_floating(id);
             return;
         }
-        if self.toplevels[index].restore_location.is_none() {
-            let current = self.toplevels[index].location;
-            self.toplevels[index].restore_location = Some(current);
-        }
+        self.save_restore_geometry(index);
         let Some(area) = self.work_area_for_window(&self.toplevels[index].window) else {
             return;
         };
@@ -1123,11 +1297,20 @@ impl FoxycatWm {
         self.configure_layout(id, target, Some(location), Some(size));
     }
 
-    fn minimize_toplevel(&mut self, id: u64) {
+    pub(crate) fn minimize_toplevel(&mut self, id: u64) {
         let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
             return;
         };
         let window = self.toplevels[index].window.clone();
+        if let Some(x11) = window.x11_surface()
+            && let Err(error) = x11.set_suspended(true)
+        {
+            tracing::warn!(
+                ?error,
+                window = x11.window_id(),
+                "failed to minimize X11 window"
+            );
+        }
         self.space.unmap_elem(&window);
         self.minimized.insert(id);
         if self.focused_toplevel == Some(id) {

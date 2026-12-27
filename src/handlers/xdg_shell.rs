@@ -81,7 +81,7 @@ impl XdgShellHandler for FoxycatWm {
             let window = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
                 .unwrap()
                 .clone();
             let initial_window_location = self.space.element_location(&window).unwrap();
@@ -113,7 +113,7 @@ impl XdgShellHandler for FoxycatWm {
             let window = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
                 .unwrap()
                 .clone();
             let initial_window_location = self.space.element_location(&window).unwrap();
@@ -158,8 +158,9 @@ fn check_grab(
     let start_data = pointer.grab_start_data()?;
 
     let (focus, _) = start_data.focus.as_ref()?;
-    // If the focus was for a different surface, ignore the request.
-    if !focus.id().same_client_as(&surface.id()) {
+    // If the focus was for a different client, ignore the request.
+    let focus_surface = focus.wl_surface()?;
+    if !focus_surface.id().same_client_as(&surface.id()) {
         return None;
     }
 
@@ -171,7 +172,7 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<ManagedWindow>, su
     // Handle toplevel commits.
     if let Some(window) = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         .cloned()
     {
         let initial_configure_sent = with_states(surface, |states| {
@@ -184,8 +185,8 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<ManagedWindow>, su
                 .initial_configure_sent
         });
 
-        if !initial_configure_sent {
-            window.toplevel().unwrap().send_configure();
+        if !initial_configure_sent && let Some(toplevel) = window.toplevel() {
+            toplevel.send_configure();
         }
     }
 
@@ -227,7 +228,7 @@ impl FoxycatWm {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().unwrap().wl_surface() == &root)
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
         else {
             return;
         };

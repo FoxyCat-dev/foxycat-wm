@@ -2,6 +2,7 @@
 
 mod config;
 mod decorations;
+mod focus;
 mod grabs;
 mod handlers;
 mod input;
@@ -12,9 +13,9 @@ mod udev;
 mod window;
 mod winit;
 mod workspaces;
+mod xwayland;
 
 use std::ffi::OsString;
-use std::process::Command;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
@@ -59,8 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Point child clients at this compositor.
-    unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
+    // Point child clients at this compositor before starting XWayland or any
+    // child processes. Clear any inherited DISPLAY so children only receive
+    // one when this compositor's XWayland is ready (FR-WM-013).
+    unsafe {
+        std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+        std::env::remove_var("DISPLAY");
+    }
     eprintln!(
         "foxycat-wm: compositor listening on WAYLAND_DISPLAY={} (backend={})",
         state.socket_name.to_string_lossy(),
@@ -70,13 +76,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     );
 
-    if let Some((program, args)) = options.command {
-        let mut child = Command::new(&program);
-        child.args(&args);
-        match child.spawn() {
-            Ok(child) => eprintln!("foxycat-wm: spawned {:?} (pid {})", program, child.id()),
-            Err(error) => eprintln!("foxycat-wm: failed to spawn {program:?}: {error}"),
-        }
+    state.pending_command = options.command;
+    if !state.start_xwayland() {
+        state.spawn_pending_command();
     }
 
     event_loop.run(None, &mut state, |state| {

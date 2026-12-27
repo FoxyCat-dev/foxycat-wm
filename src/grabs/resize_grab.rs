@@ -4,6 +4,7 @@
 //! enters a ResizeSurfaceGrab state.
 
 use crate::FoxycatWm;
+use crate::focus::FocusTarget;
 use crate::window::ManagedWindow;
 use smithay::{
     desktop::Space,
@@ -68,12 +69,14 @@ impl ResizeSurfaceGrab {
     ) -> Self {
         let initial_rect = initial_frame_rect;
 
-        ResizeSurfaceState::with(window.toplevel().unwrap().wl_surface(), |state| {
-            *state = ResizeSurfaceState::Resizing {
-                edges,
-                initial_rect,
-            };
-        });
+        if let Some(toplevel) = window.toplevel() {
+            ResizeSurfaceState::with(toplevel.wl_surface(), |state| {
+                *state = ResizeSurfaceState::Resizing {
+                    edges,
+                    initial_rect,
+                };
+            });
+        }
 
         let content_height = (initial_rect.size.h - decoration_height).max(1);
         Self {
@@ -92,7 +95,7 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
         &mut self,
         data: &mut FoxycatWm,
         handle: &mut PointerInnerHandle<'_, FoxycatWm>,
-        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        _focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
         // While the grab is active, no client has pointer focus
@@ -124,12 +127,20 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
         let mut new_content_width = new_window_width.max(1);
         let mut new_content_height = (new_window_height - self.decoration_height).max(1);
 
-        let (min_size, max_size) =
-            compositor::with_states(self.window.toplevel().unwrap().wl_surface(), |states| {
+        let (min_size, max_size) = if let Some(toplevel) = self.window.toplevel() {
+            compositor::with_states(toplevel.wl_surface(), |states| {
                 let mut guard = states.cached_state.get::<SurfaceCachedState>();
                 let data = guard.current();
                 (data.min_size, data.max_size)
-            });
+            })
+        } else if let Some(x11) = self.window.x11_surface() {
+            (
+                x11.min_size().unwrap_or_else(|| Size::from((0, 0))),
+                x11.max_size().unwrap_or_else(|| Size::from((0, 0))),
+            )
+        } else {
+            (Size::from((0, 0)), Size::from((0, 0)))
+        };
 
         let min_width = min_size.w.max(1);
         let min_height = min_size.h.max(1);
@@ -149,7 +160,36 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
         new_content_height = new_content_height.max(min_height).min(max_height);
         self.last_window_size = Size::from((new_content_width, new_content_height));
 
-        let xdg = self.window.toplevel().unwrap();
+        if let Some(x11) = self.window.x11_surface() {
+            let frame_width = new_content_width;
+            let frame_height = new_content_height + self.decoration_height;
+            let mut frame_location = self.initial_rect.loc;
+            if self.edges.intersects(ResizeEdge::LEFT) {
+                frame_location.x += self.initial_rect.size.w - frame_width;
+            }
+            if self.edges.intersects(ResizeEdge::TOP) {
+                frame_location.y += self.initial_rect.size.h - frame_height;
+            }
+            let content_location =
+                Point::from((frame_location.x, frame_location.y + self.decoration_height));
+            if let Err(error) = x11.configure(Some(Rectangle::new(
+                content_location,
+                self.last_window_size,
+            ))) {
+                tracing::warn!(?error, "failed to resize X11 window");
+            }
+            self.window.sync_content_size();
+            data.update_toplevel_location(&self.window, frame_location);
+            if data.space.element_location(&self.window).is_some() {
+                data.space
+                    .map_element(self.window.clone(), frame_location, false);
+            }
+            return;
+        }
+
+        let Some(xdg) = self.window.toplevel() else {
+            return;
+        };
         xdg.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Resizing);
             state.size = Some(self.last_window_size);
@@ -162,7 +202,7 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
         &mut self,
         data: &mut FoxycatWm,
         handle: &mut PointerInnerHandle<'_, FoxycatWm>,
-        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &RelativeMotionEvent,
     ) {
         handle.relative_motion(data, focus, event);
@@ -184,20 +224,21 @@ impl PointerGrab<FoxycatWm> for ResizeSurfaceGrab {
             // No more buttons are pressed, release the grab.
             handle.unset_grab(self, data, event.serial, event.time, true);
 
-            let xdg = self.window.toplevel().unwrap();
-            xdg.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Resizing);
-                state.size = Some(self.last_window_size);
-            });
+            if let Some(xdg) = self.window.toplevel() {
+                xdg.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Resizing);
+                    state.size = Some(self.last_window_size);
+                });
 
-            xdg.send_pending_configure();
+                xdg.send_pending_configure();
 
-            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
-                *state = ResizeSurfaceState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_rect: self.initial_rect,
-                };
-            });
+                ResizeSurfaceState::with(xdg.wl_surface(), |state| {
+                    *state = ResizeSurfaceState::WaitingForLastCommit {
+                        edges: self.edges,
+                        initial_rect: self.initial_rect,
+                    };
+                });
+            }
         }
     }
 
@@ -351,7 +392,7 @@ impl ResizeSurfaceState {
 pub fn handle_commit(space: &mut Space<ManagedWindow>, surface: &WlSurface) -> Option<()> {
     let window = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         .cloned()?;
 
     let mut window_loc = space.element_location(&window)?;
