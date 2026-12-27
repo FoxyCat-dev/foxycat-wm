@@ -1,15 +1,16 @@
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::FilterResult,
+        keyboard::{FilterResult, xkb},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
 };
 
+use crate::config::Modifiers;
 use crate::state::FoxycatWm;
 
 impl FoxycatWm {
@@ -18,14 +19,35 @@ impl FoxycatWm {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time(&event) as u32;
+                let keyboard = self.seat.get_keyboard().unwrap();
+                let key_state = event.state();
+                let pressed = key_state == KeyState::Pressed;
 
-                self.seat.get_keyboard().unwrap().input::<(), _>(
+                let _ = keyboard.input::<bool, _>(
                     self,
                     event.key_code(),
-                    event.state(),
+                    key_state,
                     serial,
                     time,
-                    |_, _, _| FilterResult::Forward,
+                    |state, mods, key_handle| {
+                        if pressed {
+                            let modifiers = Modifiers {
+                                super_key: mods.logo,
+                                ctrl: mods.ctrl,
+                                alt: mods.alt,
+                                shift: mods.shift,
+                            };
+                            let key_names: Vec<String> = key_handle
+                                .raw_syms()
+                                .iter()
+                                .map(|sym| xkb::keysym_get_name(*sym))
+                                .collect();
+                            if state.handle_keyboard_key(modifiers, &key_names, true) {
+                                return FilterResult::Intercept(true);
+                            }
+                        }
+                        FilterResult::Forward
+                    },
                 );
             }
             InputEvent::PointerMotion { .. } => {}

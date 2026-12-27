@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 
 use foxycat_config::{LoadOptions, load_and_log};
@@ -16,6 +18,7 @@ use smithay::{
             channel::{Event as ChannelEvent, channel},
             generic::Generic,
         },
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -25,7 +28,7 @@ use smithay::{
             },
         },
     },
-    utils::{Logical, Point, SERIAL_COUNTER, Serial},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorState, with_states},
         output::OutputManagerState,
@@ -44,9 +47,19 @@ use smithay::{
     },
 };
 
-use crate::config::WmConfig;
+use crate::config::{CompiledKeybinding, KeyAction, Modifiers, WmConfig};
 use crate::ipc_bridge::{IpcCommandRequest, WmIpcHandler};
 use crate::workspaces::{WorkspaceDiff, WorkspaceError, Workspaces};
+
+/// Layout state applied to a managed toplevel by window-management actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowLayout {
+    #[default]
+    Floating,
+    Maximized,
+    SnappedLeft,
+    SnappedRight,
+}
 
 /// A managed xdg-shell toplevel tracked by the WM and published over IPC.
 #[derive(Debug, Clone)]
@@ -55,6 +68,8 @@ pub struct ToplevelEntry {
     pub window: Window,
     pub workspace_id: u64,
     pub location: Point<i32, Logical>,
+    pub restore_location: Option<Point<i32, Logical>>,
+    pub layout: WindowLayout,
 }
 
 pub struct FoxycatWm {
@@ -70,6 +85,9 @@ pub struct FoxycatWm {
     pub workspaces: Workspaces,
     pub toplevels: Vec<ToplevelEntry>,
     pub focused_toplevel: Option<u64>,
+    keybindings: Vec<CompiledKeybinding>,
+    focus_history: Vec<u64>,
+    minimized: HashSet<u64>,
     next_toplevel_id: u64,
 
     // IPC integration
@@ -96,6 +114,7 @@ impl FoxycatWm {
         let start_time = std::time::Instant::now();
         let loaded = load_and_log::<WmConfig>(&LoadOptions::for_schema::<WmConfig>());
         let config = loaded.config;
+        let keybindings = config.compiled_keybindings();
         let resolved_keyboard = config.resolved_keyboard();
         tracing::info!(
             renderer = ?config.renderer,
@@ -178,6 +197,9 @@ impl FoxycatWm {
             workspaces,
             toplevels: Vec::new(),
             focused_toplevel: None,
+            keybindings,
+            focus_history: Vec::new(),
+            minimized: HashSet::new(),
             next_toplevel_id: 1,
             ipc_handle,
             _ipc_server: ipc_server,
@@ -330,6 +352,8 @@ impl FoxycatWm {
             window,
             workspace_id,
             location,
+            restore_location: None,
+            layout: WindowLayout::Floating,
         };
         let info = Self::toplevel_info(&entry);
         self.toplevels.push(entry);
@@ -367,6 +391,8 @@ impl FoxycatWm {
         };
         let entry = self.toplevels.remove(position);
         self.space.unmap_elem(&entry.window);
+        self.focus_history.retain(|id| *id != entry.id);
+        self.minimized.remove(&entry.id);
 
         if self.focused_toplevel == Some(entry.id) {
             let serial = SERIAL_COUNTER.next_serial();
@@ -389,11 +415,22 @@ impl FoxycatWm {
     }
 
     /// Updates keyboard focus, activated window states, and IPC focus state.
+    /// Focusing a minimized toplevel restores (remaps) it when its workspace
+    /// is active. Updates the MRU focus history.
     pub(crate) fn set_focus_by_id(&mut self, toplevel_id: Option<u64>, serial: Serial) -> bool {
-        if let Some(id) = toplevel_id
-            && !self.toplevels.iter().any(|entry| entry.id == id)
-        {
-            return false;
+        if let Some(id) = toplevel_id {
+            let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+                return false;
+            };
+            if self.minimized.remove(&id) {
+                let window = self.toplevels[index].window.clone();
+                let location = self.toplevels[index].location;
+                if self.toplevels[index].workspace_id == self.workspaces.active_id()
+                    && self.space.element_location(&window).is_none()
+                {
+                    self.space.map_element(window, location, false);
+                }
+            }
         }
         let focus_surface = toplevel_id.and_then(|id| {
             self.toplevels
@@ -416,6 +453,10 @@ impl FoxycatWm {
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, focus_surface, serial);
+        }
+        if let Some(id) = toplevel_id {
+            self.focus_history.retain(|existing| *existing != id);
+            self.focus_history.insert(0, id);
         }
         if self.focused_toplevel != toplevel_id {
             self.focused_toplevel = toplevel_id;
@@ -445,22 +486,24 @@ impl FoxycatWm {
 
     fn sync_space_visibility(&mut self) {
         let active = self.workspaces.active_id();
-        let updates: Vec<(Window, Point<i32, Logical>, bool)> = self
+        let updates: Vec<(u64, Window, Point<i32, Logical>, bool)> = self
             .toplevels
             .iter()
             .map(|entry| {
                 (
+                    entry.id,
                     entry.window.clone(),
                     entry.location,
                     entry.workspace_id == active,
                 )
             })
             .collect();
-        for (window, location, visible) in updates {
+        for (id, window, location, visible) in updates {
             let mapped = self.space.element_location(&window).is_some();
-            if visible && !mapped {
+            let should_map = visible && !self.minimized.contains(&id);
+            if should_map && !mapped {
                 self.space.map_element(window, location, false);
-            } else if !visible && mapped {
+            } else if !should_map && mapped {
                 self.space.unmap_elem(&window);
             }
         }
@@ -505,10 +548,317 @@ impl FoxycatWm {
         {
             return Response::error(request_id, error_codes::INVALID_ID, error.to_string());
         }
-        self.space.raise_element(&window, true);
         let serial = SERIAL_COUNTER.next_serial();
         self.set_focus_by_id(Some(toplevel_id), serial);
+        if self.space.element_location(&window).is_some() {
+            self.space.raise_element(&window, true);
+        }
         Response::ok(request_id)
+    }
+
+    fn close_toplevel_id(&self, toplevel_id: u64) -> bool {
+        let Some(entry) = self.toplevels.iter().find(|entry| entry.id == toplevel_id) else {
+            return false;
+        };
+        let Some(toplevel) = entry.window.toplevel() else {
+            return false;
+        };
+        toplevel.send_close();
+        true
+    }
+
+    // ---------------------------------------------------------------------
+    // Keybindings and window-management actions
+    // ---------------------------------------------------------------------
+
+    /// Handles a pressed key against configured keybindings. Returns true when
+    /// the key was consumed by a compositor action.
+    pub(crate) fn handle_keyboard_key(
+        &mut self,
+        modifiers: Modifiers,
+        key_names: &[String],
+        pressed: bool,
+    ) -> bool {
+        if !pressed {
+            return false;
+        }
+        let Some(action) = self
+            .keybindings
+            .iter()
+            .find(|binding| binding.chord.matches(modifiers, key_names))
+            .map(|binding| binding.action)
+        else {
+            return false;
+        };
+        self.perform_key_action(action);
+        true
+    }
+
+    fn perform_key_action(&mut self, action: KeyAction) {
+        match action {
+            KeyAction::SpawnTerminal => self.spawn_app("foxycat-terminal", &[]),
+            KeyAction::SpawnFiles => self.spawn_app("foxycat-files", &[]),
+            KeyAction::ToggleLauncher => self.spawn_app("foxycat-shell", &["--toggle-launcher"]),
+            KeyAction::LockSession => self.spawn_app("foxycat-shell", &["--lock"]),
+            KeyAction::CycleNextWindow => self.cycle_focus(false),
+            KeyAction::CyclePrevWindow => self.cycle_focus(true),
+            KeyAction::CloseWindow => {
+                if let Some(id) = self.focused_toplevel {
+                    self.close_toplevel_id(id);
+                }
+            }
+            KeyAction::WorkspaceNext => self.activate_workspace_relative(true),
+            KeyAction::WorkspacePrev => self.activate_workspace_relative(false),
+            KeyAction::MoveWindowToNextWorkspace => self.move_focused_to_adjacent_workspace(true),
+            KeyAction::MoveWindowToPrevWorkspace => self.move_focused_to_adjacent_workspace(false),
+            KeyAction::SnapLeft => self.snap_focused(true),
+            KeyAction::SnapRight => self.snap_focused(false),
+            KeyAction::ToggleMaximize => self.toggle_maximize_focused(),
+            KeyAction::RestoreOrMinimize => self.restore_or_minimize_focused(),
+        }
+    }
+
+    fn spawn_app(&self, program: &str, args: &[&str]) {
+        match ProcessCommand::new(program).args(args).spawn() {
+            Ok(child) => {
+                tracing::info!(program, pid = child.id(), "spawned app for keybinding")
+            }
+            Err(error) => {
+                tracing::warn!(program, %error, "failed to spawn app for keybinding")
+            }
+        }
+    }
+
+    fn cycle_focus(&mut self, reverse: bool) {
+        let active = self.workspaces.active_id();
+        let candidate_ids: Vec<u64> = self
+            .toplevels
+            .iter()
+            .filter(|entry| entry.workspace_id == active)
+            .map(|entry| entry.id)
+            .collect();
+        if candidate_ids.is_empty() {
+            return;
+        }
+        let mut order: Vec<u64> = self
+            .focus_history
+            .iter()
+            .copied()
+            .filter(|id| candidate_ids.contains(id))
+            .collect();
+        for id in candidate_ids {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        let target = if self.focused_toplevel.is_none() {
+            if reverse {
+                *order.last().expect("non-empty order")
+            } else {
+                order[0]
+            }
+        } else if order.len() == 1 {
+            order[0]
+        } else if reverse {
+            *order.last().expect("non-empty order")
+        } else {
+            order[1]
+        };
+        let Some(position) = self.toplevels.iter().position(|entry| entry.id == target) else {
+            return;
+        };
+        let window = self.toplevels[position].window.clone();
+        let serial = SERIAL_COUNTER.next_serial();
+        self.set_focus_by_id(Some(target), serial);
+        if self.space.element_location(&window).is_some() {
+            self.space.raise_element(&window, true);
+        }
+    }
+
+    fn activate_workspace_relative(&mut self, forward: bool) {
+        if let Some(target) = self.workspaces.adjacent_active(forward)
+            && let Err(error) = self.activate_workspace(target)
+        {
+            tracing::warn!(%error, "workspace switch failed");
+        }
+    }
+
+    fn move_focused_to_adjacent_workspace(&mut self, forward: bool) {
+        let Some(id) = self.focused_toplevel else {
+            return;
+        };
+        let Some(position) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        let from = self.toplevels[position].workspace_id;
+        if from != self.workspaces.active_id() {
+            return;
+        }
+        let Some(target) = self.workspaces.adjacent_active(forward) else {
+            return;
+        };
+        let diff = match self.workspaces.move_window(from, target) {
+            Ok(diff) => diff,
+            Err(error) => {
+                tracing::warn!(%error, "moving window to workspace failed");
+                return;
+            }
+        };
+        self.toplevels[position].workspace_id = target;
+        self.apply_workspace_diff(&diff);
+        let info = Self::toplevel_info(&self.toplevels[position]);
+        if let Some(handle) = &self.ipc_handle {
+            handle.upsert_toplevel(info);
+        }
+        self.sync_space_visibility();
+        let serial = SERIAL_COUNTER.next_serial();
+        self.set_focus_by_id(Some(id), serial);
+    }
+
+    fn work_area(&self) -> Option<Rectangle<i32, Logical>> {
+        let output = self.space.outputs().next()?.clone();
+        let geometry = self.space.output_geometry(&output)?;
+        let zone = layer_map_for_output(&output).non_exclusive_zone();
+        Some(Rectangle::new(geometry.loc + zone.loc, zone.size))
+    }
+
+    fn configure_layout(
+        &mut self,
+        id: u64,
+        layout: WindowLayout,
+        location: Option<Point<i32, Logical>>,
+        size: Option<Size<i32, Logical>>,
+    ) {
+        let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        let window = self.toplevels[index].window.clone();
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.states.unset(xdg_toplevel::State::TiledLeft);
+                state.states.unset(xdg_toplevel::State::TiledRight);
+                state.states.unset(xdg_toplevel::State::TiledTop);
+                state.states.unset(xdg_toplevel::State::TiledBottom);
+                match layout {
+                    WindowLayout::Floating => {
+                        state.size = None;
+                    }
+                    WindowLayout::Maximized => {
+                        state.states.set(xdg_toplevel::State::Maximized);
+                        state.size = size;
+                    }
+                    WindowLayout::SnappedLeft => {
+                        state.states.set(xdg_toplevel::State::TiledLeft);
+                        state.size = size;
+                    }
+                    WindowLayout::SnappedRight => {
+                        state.states.set(xdg_toplevel::State::TiledRight);
+                        state.size = size;
+                    }
+                }
+            });
+            toplevel.send_pending_configure();
+        }
+        if let Some(location) = location {
+            if self.space.element_location(&window).is_some() {
+                self.space.map_element(window, location, false);
+            }
+            self.toplevels[index].location = location;
+        }
+    }
+
+    fn restore_floating(&mut self, id: u64) {
+        let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        let location = self.toplevels[index].restore_location.take();
+        self.toplevels[index].layout = WindowLayout::Floating;
+        self.configure_layout(id, WindowLayout::Floating, location, None);
+    }
+
+    fn toggle_maximize_focused(&mut self) {
+        let Some(id) = self.focused_toplevel else {
+            return;
+        };
+        let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        if self.toplevels[index].layout == WindowLayout::Maximized {
+            self.restore_floating(id);
+            return;
+        }
+        let current = self.toplevels[index].location;
+        if self.toplevels[index].restore_location.is_none() {
+            self.toplevels[index].restore_location = Some(current);
+        }
+        let Some(area) = self.work_area() else {
+            return;
+        };
+        self.toplevels[index].layout = WindowLayout::Maximized;
+        self.configure_layout(id, WindowLayout::Maximized, Some(area.loc), Some(area.size));
+    }
+
+    fn snap_focused(&mut self, left: bool) {
+        let Some(id) = self.focused_toplevel else {
+            return;
+        };
+        let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        let target = if left {
+            WindowLayout::SnappedLeft
+        } else {
+            WindowLayout::SnappedRight
+        };
+        if self.toplevels[index].layout == target {
+            self.restore_floating(id);
+            return;
+        }
+        if self.toplevels[index].restore_location.is_none() {
+            let current = self.toplevels[index].location;
+            self.toplevels[index].restore_location = Some(current);
+        }
+        let Some(area) = self.work_area() else {
+            return;
+        };
+        let half = (area.size.w / 2).max(1);
+        let size = Size::from((half, area.size.h));
+        let location = if left {
+            area.loc
+        } else {
+            Point::from((area.loc.x + half, area.loc.y))
+        };
+        self.toplevels[index].layout = target;
+        self.configure_layout(id, target, Some(location), Some(size));
+    }
+
+    fn minimize_focused(&mut self) {
+        let Some(id) = self.focused_toplevel else {
+            return;
+        };
+        let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        let window = self.toplevels[index].window.clone();
+        self.space.unmap_elem(&window);
+        self.minimized.insert(id);
+        let serial = SERIAL_COUNTER.next_serial();
+        self.set_focus_by_id(None, serial);
+    }
+
+    fn restore_or_minimize_focused(&mut self) {
+        let Some(id) = self.focused_toplevel else {
+            return;
+        };
+        let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        if self.toplevels[index].layout != WindowLayout::Floating {
+            self.restore_floating(id);
+        } else {
+            self.minimize_focused();
+        }
     }
 
     pub(crate) fn handle_ipc_command(&mut self, request_id: u64, command: Command) -> Response {
@@ -525,23 +875,14 @@ impl FoxycatWm {
                 self.focus_toplevel_command(toplevel_id, request_id)
             }
             Command::CloseToplevel { toplevel_id } => {
-                let Some(window) = self
-                    .toplevels
-                    .iter()
-                    .find(|entry| entry.id == toplevel_id)
-                    .map(|entry| entry.window.clone())
-                else {
-                    return Response::error(
+                if self.close_toplevel_id(toplevel_id) {
+                    Response::ok(request_id)
+                } else {
+                    Response::error(
                         request_id,
                         error_codes::INVALID_ID,
                         format!("unknown toplevel id {toplevel_id}"),
-                    );
-                };
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.send_close();
-                    Response::ok(request_id)
-                } else {
-                    Response::error(request_id, error_codes::INVALID_ID, "not an xdg toplevel")
+                    )
                 }
             }
             Command::Unknown(_) => {

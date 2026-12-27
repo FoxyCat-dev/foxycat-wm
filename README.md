@@ -13,10 +13,12 @@ Implements `SPEC-WM-001`. Current milestone: **compositor core / nested winit ba
 - **IPC server (`foxycat-ipc`, pinned git rev):** binds `$XDG_RUNTIME_DIR/foxycat/wm.sock` with a custom `RequestHandler`, bridges client commands to the calloop event loop, publishes outputs, toplevels, workspace changes and focus state; implements `activate_workspace`, `focus_toplevel`, `close_toplevel` with `invalid_id`/`unknown_command` responses
 - **Window-management state:** toplevel registry (id, app_id, title, workspace), focus tracking with activated states + keyboard focus, raises on click/focus, title/app_id change updates, close request delivery, dynamic workspace creation/removal/renumbering and per-workspace window visibility
 - **Configuration (`wm.toml` via `foxycat-config`, pinned git rev):** `renderer`, `input.keyboard` (applied to the keyboard via XKB; config > `XKB_DEFAULT_*` > `us`), `outputs.<connector>` (validated, stored for future output application), `keybindings` defaults/overrides with chord grammar, unknown-action warnings, duplicate/invalid-chord errors and default fallback
+- **Keybinding execution (FR-WM-020):** keyboard input filter matches configured chords (`Modifiers` + xkbcommon keysym name, keysym names case-insensitive) and executes actions: spawn `foxycat-terminal` / `foxycat-files`, `foxycat-shell --toggle-launcher` / `--lock`, MRU Alt+Tab / Alt+Shift+Tab cycling (restores minimized windows), close focused toplevel, workspace next/previous, move focused window to next/previous workspace and follow, snap left/right (half work area via Tiled states + configure size), toggle maximize, restore/unmaximize or minimize (`Super+Down`); unmatched keys are forwarded to the focused client
+- Work area excludes layer-shell exclusive zones; minimized windows are unmapped and restored by focus/cycle/IPC `focus_toplevel`
 - CLI: `foxycat-wm [-c|--command PROGRAM [ARGS...]]` (optionally spawns a Wayland client inside the nested compositor)
 - Set `WAYLAND_DISPLAY` for children automatically; listen socket auto-selected
 
-Not yet implemented in this milestone: udev/DRM/libinput backend, XWayland, server-side window decorations (xdg-decoration), greeter mode, session lock, screencopy, applying keybinding actions and `renderer`/`outputs` config, IPC `focus_toplevel`/workspace keyboard shortcuts. These follow in subsequent milestones.
+Not yet implemented in this milestone: udev/DRM/libinput backend, XWayland, server-side window decorations (xdg-decoration + bundled icons), greeter mode, session lock, screencopy, applying `renderer`/`outputs` config, and keybinding drag/snap interactions that need decoration hit-testing. These follow in subsequent milestones.
 
 ## Build and run
 

@@ -182,6 +182,98 @@ impl Workspaces {
         Ok(self.diff_from(&old))
     }
 
+    /// Returns the workspace id adjacent to the active one in the requested
+    /// direction (`forward = true` -> next, false -> previous), if it exists.
+    pub fn adjacent_active(&self, forward: bool) -> Option<u64> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == self.active)?;
+        let target = if forward {
+            index + 1
+        } else {
+            index.checked_sub(1)?
+        };
+        self.entries.get(target).map(|entry| entry.id)
+    }
+
+    /// Moves one window from `from_workspace` to `to_workspace`, makes
+    /// `to_workspace` active (move-and-follow), and applies the dynamic
+    /// workspace append/remove/renumber rules.
+    pub fn move_window(
+        &mut self,
+        from_workspace: u64,
+        to_workspace: u64,
+    ) -> Result<WorkspaceDiff, WorkspaceError> {
+        if from_workspace == to_workspace {
+            if self.entries.iter().any(|entry| entry.id == from_workspace) {
+                return Ok(WorkspaceDiff::default());
+            }
+            return Err(WorkspaceError {
+                workspace_id: from_workspace,
+            });
+        }
+        let Some(from_index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == from_workspace)
+        else {
+            return Err(WorkspaceError {
+                workspace_id: from_workspace,
+            });
+        };
+        let Some(to_index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == to_workspace)
+        else {
+            return Err(WorkspaceError {
+                workspace_id: to_workspace,
+            });
+        };
+        if self.entries[from_index].window_count == 0 {
+            return Err(WorkspaceError {
+                workspace_id: from_workspace,
+            });
+        }
+        let old = self.snapshot();
+        self.entries[from_index].window_count -= 1;
+        self.entries[to_index].window_count += 1;
+        self.active = to_workspace;
+
+        // If the target became non-empty while being the last workspace,
+        // append a new trailing empty workspace.
+        if to_index == self.entries.len() - 1 {
+            let id = self.next_id;
+            self.next_id += 1;
+            let name = (self.entries.len() + 1).to_string();
+            self.entries.push(Entry {
+                id,
+                name,
+                window_count: 0,
+            });
+        }
+
+        // Remove the source workspace if it became empty and is not the
+        // trailing workspace. The active workspace is `to_workspace`, so the
+        // removed source can never be active.
+        if let Some(source_index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == from_workspace)
+            && self.entries[source_index].window_count == 0
+            && source_index != self.entries.len() - 1
+        {
+            self.entries.remove(source_index);
+        }
+
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            entry.name = (index + 1).to_string();
+        }
+        debug_assert!(self.invariant_holds());
+        Ok(self.diff_from(&old))
+    }
+
     /// Checks the structural invariants (used by tests and debug assertions).
     pub fn invariant_holds(&self) -> bool {
         if self.entries.is_empty() {
@@ -370,6 +462,90 @@ mod tests {
         // Removing from an empty/unknown workspace is a safe no-op.
         assert!(workspaces.on_window_removed(2).is_empty());
         assert!(workspaces.on_window_removed(999).is_empty());
+    }
+
+    #[test]
+    fn adjacent_workspace_navigation_bounds() {
+        let mut workspaces = Workspaces::new();
+        workspaces.window_added_to_active(); // ws1 active, ws2 empty trailing
+        assert_eq!(workspaces.adjacent_active(true), Some(2));
+        assert_eq!(workspaces.adjacent_active(false), None);
+
+        workspaces.activate_workspace(2).unwrap();
+        assert_eq!(workspaces.adjacent_active(true), None);
+        assert_eq!(workspaces.adjacent_active(false), Some(1));
+    }
+
+    #[test]
+    fn moving_window_to_trailing_workspace_appends_new_trailing_and_removes_source() {
+        let mut workspaces = Workspaces::new();
+        workspaces.window_added_to_active(); // ws1:1 (active), ws2:0
+        let diff = workspaces.move_window(1, 2).unwrap();
+        assert_eq!(diff.removed, vec![1]);
+        // ws2 becomes active "1" with the window; new trailing ws3 "2".
+        assert_eq!(
+            workspaces.snapshot(),
+            vec![ws(2, "1", true), ws(3, "2", false)]
+        );
+        assert_eq!(diff.updated, vec![ws(2, "1", true), ws(3, "2", false)]);
+        assert_eq!(workspaces.window_count(2), Some(1));
+        assert_eq!(workspaces.window_count(3), Some(0));
+        assert_eq!(workspaces.active_id(), 2);
+        assert!(workspaces.invariant_holds());
+    }
+
+    #[test]
+    fn moving_window_between_nonempty_workspaces_keeps_source() {
+        let mut workspaces = Workspaces::new();
+        workspaces.window_added_to_active(); // ws1:1
+        workspaces.window_added_to_active(); // ws1:2, ws2:0
+        workspaces.activate_workspace(2).unwrap();
+        workspaces.window_added_to_active(); // ws2:1, ws3:0, active ws2
+        workspaces.activate_workspace(1).unwrap();
+        // Move one of ws1's two windows to ws2 (active follows ws2).
+        let diff = workspaces.move_window(1, 2).unwrap();
+        assert!(diff.removed.is_empty());
+        assert_eq!(
+            workspaces.snapshot(),
+            vec![ws(1, "1", false), ws(2, "2", true), ws(3, "3", false)]
+        );
+        assert_eq!(workspaces.window_count(1), Some(1));
+        assert_eq!(workspaces.window_count(2), Some(2));
+        assert_eq!(workspaces.active_id(), 2);
+        assert_eq!(diff.updated, vec![ws(1, "1", false), ws(2, "2", true)]);
+        assert!(workspaces.invariant_holds());
+    }
+
+    #[test]
+    fn moving_window_to_previous_workspace_removes_empty_nonactive_source() {
+        let mut workspaces = Workspaces::new();
+        workspaces.window_added_to_active(); // ws1:1
+        workspaces.activate_workspace(2).unwrap();
+        workspaces.window_added_to_active(); // ws2:1(active), ws3:0
+        // Add another window to ws1? It already has 1; move ws2's only window to ws1.
+        let diff = workspaces.move_window(2, 1).unwrap();
+        assert_eq!(diff.removed, vec![2]);
+        assert_eq!(
+            workspaces.snapshot(),
+            vec![ws(1, "1", true), ws(3, "2", false)]
+        );
+        assert_eq!(workspaces.window_count(1), Some(2));
+        assert_eq!(workspaces.active_id(), 1);
+        assert!(workspaces.invariant_holds());
+    }
+
+    #[test]
+    fn moving_window_validates_workspaces() {
+        let mut workspaces = Workspaces::new();
+        workspaces.window_added_to_active(); // ws1:1, ws2:0
+        assert_eq!(
+            workspaces.move_window(1, 1).unwrap(),
+            WorkspaceDiff::default()
+        );
+        assert!(workspaces.move_window(1, 99).is_err());
+        assert!(workspaces.move_window(2, 1).is_err()); // ws2 has no windows
+        assert!(workspaces.move_window(99, 1).is_err());
+        assert!(workspaces.invariant_holds());
     }
 
     #[test]
