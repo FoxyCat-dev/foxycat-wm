@@ -17,7 +17,13 @@ mod xwayland;
 
 use std::ffi::OsString;
 
-use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+use smithay::reexports::{
+    calloop::{
+        EventLoop,
+        signals::{Signal, Signals},
+    },
+    wayland_server::Display,
+};
 
 pub use state::FoxycatWm;
 
@@ -43,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = options.backend.resolve();
 
     let mut event_loop: EventLoop<'static, FoxycatWm> = EventLoop::try_new()?;
+    install_reload_signal(&event_loop)?;
     let display: Display<FoxycatWm> = Display::new()?;
     let mut state = FoxycatWm::new(&mut event_loop, display);
 
@@ -195,6 +202,42 @@ fn init_logging() {
     } else {
         tracing_subscriber::fmt::init();
     }
+}
+
+/// Clears the blocked SIGHUP mask inherited from the compositor's signalfd
+/// source before `exec` so spawned clients keep default hangup behaviour.
+/// Only async-signal-safe libc calls are used (required by `pre_exec`).
+pub(crate) fn unblock_sighup_in_child() -> std::io::Result<()> {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut set) != 0 || libc::sigaddset(&mut set, libc::SIGHUP) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Installs the SIGHUP configuration-reload event source before any threads
+/// inherit the process signal mask (FR-WM-024). The calloop signals source
+/// uses signalfd; SIGHUP is blocked on the main thread and handled in the
+/// event loop without terminating the compositor.
+fn install_reload_signal(
+    event_loop: &EventLoop<'static, FoxycatWm>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let signals = Signals::new(&[Signal::SIGHUP])?;
+    event_loop
+        .handle()
+        .insert_source(signals, |event, _, state: &mut FoxycatWm| {
+            if event.signal() == Signal::SIGHUP {
+                tracing::info!("received SIGHUP; reloading WM configuration");
+                state.reload_config();
+            }
+        })
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+    Ok(())
 }
 
 #[cfg(test)]

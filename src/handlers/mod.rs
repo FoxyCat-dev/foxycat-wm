@@ -12,6 +12,7 @@ use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::{Logical, Point},
     wayland::{
+        idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
         pointer_constraints::PointerConstraintsHandler,
         selection::{
@@ -174,6 +175,28 @@ impl XdgActivationHandler for FoxycatWm {
 }
 
 //
+// Idle inhibit (FR-WM-009)
+//
+
+impl IdleInhibitHandler for FoxycatWm {
+    fn inhibit(&mut self, surface: WlSurface) {
+        *self.idle_inhibitors.entry(surface.clone()).or_insert(0) += 1;
+        let count = self.idle_inhibitors.get(&surface).copied().unwrap_or(0);
+        tracing::debug!(?surface, count, "idle inhibitor added");
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        if let Some(count) = self.idle_inhibitors.get_mut(&surface) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.idle_inhibitors.remove(&surface);
+            }
+        }
+        tracing::debug!(?surface, "idle inhibitor removed");
+    }
+}
+
+//
 // XWayland shell / keyboard grab integration, and X11 selection bridging
 //
 
@@ -225,5 +248,8 @@ smithay::delegate_xdg_activation!(FoxycatWm);
 smithay::delegate_layer_shell!(FoxycatWm);
 smithay::delegate_pointer_constraints!(FoxycatWm);
 smithay::delegate_viewporter!(FoxycatWm);
+smithay::delegate_single_pixel_buffer!(FoxycatWm);
+smithay::delegate_idle_inhibit!(FoxycatWm);
+smithay::delegate_relative_pointer!(FoxycatWm);
 smithay::delegate_xwayland_shell!(FoxycatWm);
 smithay::delegate_xwayland_keyboard_grab!(FoxycatWm);

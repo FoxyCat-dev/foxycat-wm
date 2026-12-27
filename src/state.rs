@@ -30,11 +30,13 @@ use smithay::{
             },
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorState, with_states},
+        idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
+        relative_pointer::RelativePointerManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::{
             wlr_layer::{
@@ -47,6 +49,7 @@ use smithay::{
             },
         },
         shm::ShmState,
+        single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
@@ -136,6 +139,10 @@ pub struct FoxycatWm {
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub pointer_constraints_state: PointerConstraintsState,
+    pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub(crate) idle_inhibitors: HashMap<WlSurface, usize>,
+    pub relative_pointer_state: RelativePointerManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
     pub popups: PopupManager,
@@ -172,6 +179,9 @@ impl FoxycatWm {
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
+        let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
 
@@ -265,6 +275,10 @@ impl FoxycatWm {
             data_device_state,
             primary_selection_state,
             pointer_constraints_state,
+            single_pixel_buffer_state,
+            idle_inhibit_manager_state,
+            idle_inhibitors: HashMap::new(),
+            relative_pointer_state,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             popups,
@@ -994,6 +1008,110 @@ impl FoxycatWm {
     }
 
     // ---------------------------------------------------------------------
+    // Live configuration reload (FR-WM-024)
+    // ---------------------------------------------------------------------
+
+    fn try_apply_keyboard_config(&mut self, settings: &crate::config::ResolvedKeyboard) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return false;
+        };
+        let xkb_config = XkbConfig {
+            rules: "",
+            model: "",
+            layout: &settings.layout,
+            variant: &settings.variant,
+            options: settings.options.clone(),
+        };
+        match keyboard.set_xkb_config(self, xkb_config) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    layout = %settings.layout,
+                    variant = %settings.variant,
+                    "failed to apply keyboard configuration"
+                );
+                false
+            }
+        }
+    }
+
+    /// Handles `SIGHUP`: reloads `wm.toml` through `foxycat-config`, applies
+    /// `[input.keyboard]` and `[keybindings]` live, keeps runtime-only
+    /// `renderer`/`outputs` values with informational diagnostics when they
+    /// differ, and never terminates the compositor (FR-WM-024).
+    pub fn reload_config(&mut self) {
+        let loaded = load_and_log::<WmConfig>(&LoadOptions::for_schema::<WmConfig>());
+        let mut plan = WmConfig::plan_reload(&self.config, &loaded.config);
+
+        if loaded.used_defaults {
+            tracing::warn!(
+                "reloaded WM configuration contains errors; built-in defaults applied to live settings"
+            );
+        }
+        if plan.renderer_changed {
+            tracing::info!(
+                current = ?self.config.renderer,
+                reloaded = ?loaded.config.renderer,
+                "renderer changes cannot be applied live; keeping current runtime renderer"
+            );
+        }
+        if plan.outputs_changed {
+            tracing::info!(
+                current = self.config.outputs.len(),
+                reloaded = loaded.config.outputs.len(),
+                "output configuration changes cannot be applied live; keeping current runtime outputs"
+            );
+        }
+
+        if plan.keyboard_changed {
+            if self.try_apply_keyboard_config(&plan.keyboard) {
+                tracing::info!(
+                    layout = %plan.keyboard.layout,
+                    variant = %plan.keyboard.variant,
+                    "applied reloaded keyboard configuration"
+                );
+            } else {
+                let fallback = WmConfig::default().resolved_keyboard();
+                if self.try_apply_keyboard_config(&fallback) {
+                    tracing::warn!(
+                        layout = %fallback.layout,
+                        variant = %fallback.variant,
+                        "reloaded keyboard configuration rejected; fell back to built-in defaults"
+                    );
+                    plan.effective.input.keyboard = WmConfig::default().input.keyboard;
+                } else {
+                    tracing::warn!(
+                        "reloaded keyboard configuration rejected and built-in defaults failed; keeping previous keyboard configuration"
+                    );
+                    plan.effective.input.keyboard = self.config.input.keyboard.clone();
+                }
+            }
+        }
+
+        let applied_keybindings = plan.applied_keybindings;
+        let used_defaults = loaded.used_defaults;
+        self.keybindings = plan.effective.compiled_keybindings();
+        self.config = plan.effective;
+        let effective_keyboard = self.config.resolved_keyboard();
+        tracing::info!(
+            used_defaults,
+            keybindings = applied_keybindings,
+            keyboard_layout = %effective_keyboard.layout,
+            keyboard_variant = %effective_keyboard.variant,
+            "reloaded WM configuration"
+        );
+    }
+
+    /// Returns true while any live surface currently holds an idle inhibitor
+    /// (`zwp_idle_inhibit_manager_v1`, FR-WM-009). Dead surfaces are pruned.
+    pub fn idle_inhibited(&mut self) -> bool {
+        self.idle_inhibitors
+            .retain(|surface, count| *count > 0 && surface.alive());
+        !self.idle_inhibitors.is_empty()
+    }
+
+    // ---------------------------------------------------------------------
     // Keybindings and window-management actions
     // ---------------------------------------------------------------------
 
@@ -1045,7 +1163,17 @@ impl FoxycatWm {
     }
 
     fn spawn_app(&self, program: &str, args: &[&str]) {
-        match ProcessCommand::new(program).args(args).spawn() {
+        let mut command = ProcessCommand::new(program);
+        command.args(args);
+        // SIGHUP is blocked in the compositor for signalfd-based reloads;
+        // restore default mask disposition in spawned children.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(
+                &mut command,
+                crate::unblock_sighup_in_child,
+            );
+        }
+        match command.spawn() {
             Ok(child) => {
                 tracing::info!(program, pid = child.id(), "spawned app for keybinding")
             }
