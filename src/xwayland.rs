@@ -530,10 +530,16 @@ impl XwmHandler for FoxycatWm {
         button: u32,
         edge: X11ResizeEdge,
     ) {
+        if self.session_locked() {
+            return;
+        }
         self.start_x11_resize_grab(&window, button, resize_edge_from_x11(edge));
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32) {
+        if self.session_locked() {
+            return;
+        }
         self.start_x11_move_grab(&window, button);
     }
 

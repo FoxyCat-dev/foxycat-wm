@@ -213,6 +213,9 @@ struct SurfaceData {
     drm_output: UdevDrmOutput,
     primary: bool,
     render_timer: Option<RegistrationToken>,
+    /// True when the queued DRM frame was rendered in session-lock mode, so
+    /// its vblank may count toward lock confirmation.
+    queued_locked_frame: bool,
 }
 
 struct UdevState<R> {
@@ -730,6 +733,8 @@ where
                     );
                     wm.space.map_output(&surface.output, position);
                     layer_map_for_output(&surface.output).arrange();
+                    surface.queued_locked_frame = false;
+                    wm.on_output_changed_for_lock(&surface.output);
                 }
                 surface.primary = resolved.primary;
             } else {
@@ -848,6 +853,7 @@ where
                 drm_output,
                 primary: resolved.primary,
                 render_timer: None,
+                queued_locked_frame: false,
             },
         );
         Ok(crtc)
@@ -861,6 +867,7 @@ where
             self.loop_handle.remove(token);
         }
         wm.relocate_windows_from_output(&surface.output);
+        wm.on_output_removed_for_lock(&surface.output);
         wm.space.unmap_output(&surface.output);
         let global = surface.global.clone();
         wm.display_handle.remove_global::<FoxycatWm>(global);
@@ -918,7 +925,7 @@ where
         }
     }
 
-    fn handle_vblank(&mut self, _wm: &mut FoxycatWm, crtc: crtc::Handle) {
+    fn handle_vblank(&mut self, wm: &mut FoxycatWm, crtc: crtc::Handle) {
         let Some(surface) = self
             .surfaces
             .values_mut()
@@ -927,9 +934,14 @@ where
             return;
         };
         let result = surface.drm_output.frame_submitted();
-        let duration = frame_duration(&surface.output);
+        let queued_locked_frame = std::mem::take(&mut surface.queued_locked_frame);
+        let output = surface.output.clone();
+        let duration = frame_duration(&output);
         match result {
             Ok(_) => {
+                if queued_locked_frame {
+                    wm.session_lock_frame_presented(&output);
+                }
                 self.schedule_surface_render(crtc, duration.mul_f64(0.4));
             }
             Err(error) => {
@@ -974,20 +986,28 @@ where
             .map(|pointer| pointer.current_location())
             .unwrap_or_default();
 
-        let elements = match space_render_elements(renderer, [&wm.space], &surface.output, 1.0) {
-            Ok(space_elements) => space_elements
+        let locked = wm.session_locked();
+        let elements = if locked {
+            wm.lock_render_elements(renderer, &surface.output)
                 .into_iter()
-                .map(UdevRenderElement::Space)
-                .collect::<Vec<_>>(),
-            Err(error) => {
-                tracing::warn!(?error, "failed to collect render elements");
-                break 'render RenderOutcome {
-                    queued: false,
-                    retry_delay: Duration::from_millis(50),
-                };
+                .map(SpaceRenderElements::Surface)
+                .collect::<Vec<_>>()
+        } else {
+            match space_render_elements(renderer, [&wm.space], &surface.output, 1.0) {
+                Ok(space_elements) => space_elements,
+                Err(error) => {
+                    tracing::warn!(?error, "failed to collect render elements");
+                    break 'render RenderOutcome {
+                        queued: false,
+                        retry_delay: Duration::from_millis(50),
+                    };
+                }
             }
         };
-        let mut elements = elements;
+        let mut elements = elements
+            .into_iter()
+            .map(UdevRenderElement::Space)
+            .collect::<Vec<_>>();
         if output_geometry.to_f64().contains(pointer_location) {
             let cursor_physical: Point<f64, Physical> =
                 (pointer_location - output_geometry.loc.to_f64()).to_physical(scale);
@@ -1009,10 +1029,15 @@ where
             }
         }
 
+        let clear_color = if locked {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.1, 0.1, 0.1, 1.0]
+        };
         let rendered = match surface.drm_output.render_frame(
             renderer,
             &elements,
-            [0.1, 0.1, 0.1, 1.0],
+            clear_color,
             FrameFlags::DEFAULT,
         ) {
             Ok(result) => {
@@ -1033,14 +1058,19 @@ where
                     retry_delay: frame_duration(&surface.output),
                 }
             } else {
+                surface.queued_locked_frame = locked;
                 let now = wm.start_time.elapsed();
                 let output = surface.output.clone();
-                for window in wm.space.elements() {
-                    window.send_frame(&output, now, None, |_, _| Some(output.clone()));
-                }
-                let layers: Vec<_> = layer_map_for_output(&output).layers().cloned().collect();
-                for layer in layers {
-                    layer.send_frame(&output, now, None, |_, _| Some(output.clone()));
+                if locked {
+                    wm.send_lock_frame_callbacks(&output, now, None);
+                } else {
+                    for window in wm.space.elements() {
+                        window.send_frame(&output, now, None, |_, _| Some(output.clone()));
+                    }
+                    let layers: Vec<_> = layer_map_for_output(&output).layers().cloned().collect();
+                    for layer in layers {
+                        layer.send_frame(&output, now, None, |_, _| Some(output.clone()));
+                    }
                 }
                 RenderOutcome {
                     queued: true,
