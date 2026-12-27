@@ -71,6 +71,9 @@ impl XdgShellHandler for FoxycatWm {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.session_locked() {
+            return;
+        }
         let seat = Seat::from_resource(&seat).unwrap();
 
         let wl_surface = surface.wl_surface();
@@ -103,6 +106,9 @@ impl XdgShellHandler for FoxycatWm {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
+        if self.session_locked() {
+            return;
+        }
         let seat = Seat::from_resource(&seat).unwrap();
 
         let wl_surface = surface.wl_surface();

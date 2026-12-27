@@ -38,6 +38,7 @@ use smithay::{
         pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
+        session_lock::SessionLockManagerState,
         shell::{
             wlr_layer::{
                 Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure,
@@ -118,6 +119,9 @@ pub struct FoxycatWm {
     pub xdisplay: Option<u32>,
     pub(crate) pending_command: Option<(OsString, Vec<OsString>)>,
 
+    // Session lock state (FR-WM-014)
+    pub(crate) active_session_lock: Option<crate::session_lock::ActiveSessionLock>,
+
     // IPC integration
     pub(crate) ipc_handle: Option<ServerHandle>,
     _ipc_server: Option<IpcServer>,
@@ -125,6 +129,10 @@ pub struct FoxycatWm {
     // Keep the active backend runtime (for example the udev renderer state)
     // alive for the lifetime of the compositor.
     pub(crate) backend_runtime: Option<Box<dyn std::any::Any>>,
+    /// True for the nested winit development backend; lock confirmation uses a
+    /// short redraw fallback because the host compositor may withhold frame
+    /// callbacks for occluded nested windows.
+    pub(crate) nested_winit: bool,
 
     // Smithay protocol state
     pub compositor_state: CompositorState,
@@ -143,6 +151,7 @@ pub struct FoxycatWm {
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub(crate) idle_inhibitors: HashMap<WlSurface, usize>,
     pub relative_pointer_state: RelativePointerManagerState,
+    pub session_lock_state: SessionLockManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
     pub popups: PopupManager,
@@ -182,6 +191,7 @@ impl FoxycatWm {
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
 
@@ -259,10 +269,12 @@ impl FoxycatWm {
             xwm: None,
             xdisplay: None,
             pending_command: None,
+            active_session_lock: None,
             ipc_handle,
             _ipc_server: ipc_server,
             socket_name,
             backend_runtime: None,
+            nested_winit: false,
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -279,6 +291,7 @@ impl FoxycatWm {
             idle_inhibit_manager_state,
             idle_inhibitors: HashMap::new(),
             relative_pointer_state,
+            session_lock_state,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             popups,
@@ -342,6 +355,9 @@ impl FoxycatWm {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        if self.session_locked() {
+            return self.surface_under_locked(pos);
+        }
         let (window, origin) = self.space.element_under(pos)?;
         let local = pos - origin.to_f64();
         let hit = window.hit_test(local);
@@ -848,6 +864,9 @@ impl FoxycatWm {
     /// Focusing a minimized toplevel restores (remaps) it when its workspace
     /// is active. Updates the MRU focus history.
     pub(crate) fn set_focus_by_id(&mut self, toplevel_id: Option<u64>, serial: Serial) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         if let Some(id) = toplevel_id {
             let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
                 return false;

@@ -251,5 +251,6 @@ smithay::delegate_viewporter!(FoxycatWm);
 smithay::delegate_single_pixel_buffer!(FoxycatWm);
 smithay::delegate_idle_inhibit!(FoxycatWm);
 smithay::delegate_relative_pointer!(FoxycatWm);
+smithay::delegate_session_lock!(FoxycatWm);
 smithay::delegate_xwayland_shell!(FoxycatWm);
 smithay::delegate_xwayland_keyboard_grab!(FoxycatWm);

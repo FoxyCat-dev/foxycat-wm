@@ -18,6 +18,7 @@ pub fn init_winit(
     state: &mut FoxycatWm,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (mut backend, winit) = winit::init()?;
+    state.nested_winit = true;
 
     let mode = Mode {
         size: backend.window_size(),
@@ -64,46 +65,68 @@ pub fn init_winit(
                         None,
                     );
                     layer_map_for_output(&output).arrange();
+                    state.on_output_changed_for_lock(&output);
                     state.ipc_upsert_output(width, height);
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
                     let size = backend.window_size();
                     let damage = Rectangle::from_size(size);
+                    let locked = state.session_locked();
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
-                        smithay::desktop::space::render_output::<
-                            _,
-                            WmRenderElement<GlesRenderer>,
-                            _,
-                            _,
-                        >(
-                            &output,
-                            renderer,
-                            &mut framebuffer,
-                            1.0,
-                            0,
-                            [&state.space],
-                            &[],
-                            &mut damage_tracker,
-                            [0.1, 0.1, 0.1, 1.0],
-                        )
-                        .unwrap();
+                        if locked {
+                            let elements =
+                                state.lock_render_elements::<GlesRenderer>(renderer, &output);
+                            damage_tracker
+                                .render_output(
+                                    renderer,
+                                    &mut framebuffer,
+                                    0,
+                                    &elements,
+                                    [0.0, 0.0, 0.0, 1.0],
+                                )
+                                .unwrap();
+                        } else {
+                            smithay::desktop::space::render_output::<
+                                _,
+                                WmRenderElement<GlesRenderer>,
+                                _,
+                                _,
+                            >(
+                                &output,
+                                renderer,
+                                &mut framebuffer,
+                                1.0,
+                                0,
+                                [&state.space],
+                                &[],
+                                &mut damage_tracker,
+                                [0.1, 0.1, 0.1, 1.0],
+                            )
+                            .unwrap();
+                        }
                     }
                     backend.submit(Some(&[damage])).unwrap();
+                    state.session_lock_frame_presented(&output);
 
                     let now = state.start_time.elapsed();
-                    state.space.elements().for_each(|window| {
-                        window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                            Some(output.clone())
-                        })
-                    });
-                    let layers: Vec<_> = layer_map_for_output(&output).layers().cloned().collect();
-                    for layer in layers {
-                        layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                            Some(output.clone())
+                    if locked {
+                        state.send_lock_frame_callbacks(&output, now, Some(Duration::ZERO));
+                    } else {
+                        state.space.elements().for_each(|window| {
+                            window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                                Some(output.clone())
+                            })
                         });
+                        let layers: Vec<_> =
+                            layer_map_for_output(&output).layers().cloned().collect();
+                        for layer in layers {
+                            layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                                Some(output.clone())
+                            });
+                        }
                     }
 
                     state.space.refresh();

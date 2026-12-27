@@ -30,7 +30,7 @@ impl FoxycatWm {
                     serial,
                     time,
                     |state, mods, key_handle| {
-                        if pressed {
+                        if pressed && !state.session_locked() {
                             let modifiers = Modifiers {
                                 super_key: mods.logo,
                                 ctrl: mods.ctrl,
@@ -85,7 +85,7 @@ impl FoxycatWm {
                     },
                 );
                 pointer.frame(self);
-                if !pointer.is_grabbed() {
+                if !pointer.is_grabbed() && !self.session_locked() {
                     self.update_decoration_hover(pos);
                 }
             }
@@ -124,7 +124,7 @@ impl FoxycatWm {
                     },
                 );
                 pointer.frame(self);
-                if !pointer.is_grabbed() {
+                if !pointer.is_grabbed() && !self.session_locked() {
                     self.update_decoration_hover(pos);
                 }
             }
@@ -139,7 +139,12 @@ impl FoxycatWm {
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     let position = pointer.current_location();
-                    if let Some((window, origin, hit)) = self.decoration_target_at(position) {
+                    if self.session_locked() {
+                        // Input goes only to lock surfaces; clicking a lock
+                        // surface gives it keyboard focus.
+                        self.focus_lock_surface_at(position);
+                    } else if let Some((window, origin, hit)) = self.decoration_target_at(position)
+                    {
                         self.focus_window(&window, serial);
                         if hit != crate::decorations::FrameHit::Content {
                             consumed = self.handle_decoration_pointer_press(
