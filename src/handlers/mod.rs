@@ -2,6 +2,8 @@ mod compositor;
 mod layer_shell;
 mod xdg_shell;
 
+use std::os::unix::io::OwnedFd;
+
 use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
@@ -13,24 +15,33 @@ use smithay::{
         output::OutputHandler,
         pointer_constraints::PointerConstraintsHandler,
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
                 set_data_device_focus,
             },
+            primary_selection::{
+                PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+            },
         },
+        xdg_activation::{
+            XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+        },
+        xwayland_keyboard_grab::XWaylandKeyboardGrabHandler,
+        xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
+    xwayland::{X11Surface, xwm::XwmId},
 };
 
-use crate::FoxycatWm;
+use crate::{FoxycatWm, focus::FocusTarget};
 
 //
 // Wl Seat
 //
 
 impl SeatHandler for FoxycatWm {
-    type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
+    type KeyboardFocus = FocusTarget;
+    type PointerFocus = FocusTarget;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<FoxycatWm> {
@@ -39,10 +50,12 @@ impl SeatHandler for FoxycatWm {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&FocusTarget>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|surface| dh.get_client(surface.id()).ok());
-        set_data_device_focus(dh, seat, client);
+        let wl_surface = focused.and_then(FocusTarget::wl_surface);
+        let client = wl_surface.and_then(|surface| dh.get_client(surface.id()).ok());
+        set_data_device_focus(dh, seat, client.clone());
+        set_primary_focus(dh, seat, client);
     }
 }
 
@@ -63,11 +76,53 @@ impl PointerConstraintsHandler for FoxycatWm {
 }
 
 //
-// Wl Data Device (clipboard; full DnD grab handling comes with the DnD milestone)
+// Selections / clipboard (Wayland data_device + primary selection bridging
+// with XWayland selections, FR-WM-013)
 //
 
 impl SelectionHandler for FoxycatWm {
     type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        let Some(xwm) = self.xwm.as_mut() else {
+            return;
+        };
+        if let Err(error) = xwm.new_selection(ty, source.map(|source| source.mime_types())) {
+            tracing::warn!(
+                ?error,
+                ?ty,
+                "failed to publish Wayland selection to XWayland"
+            );
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &(),
+    ) {
+        let handle = self.loop_handle.clone();
+        let Some(xwm) = self.xwm.as_mut() else {
+            return;
+        };
+        if let Err(error) = xwm.send_selection(ty, mime_type, fd, handle) {
+            tracing::warn!(?error, ?ty, "failed to read Wayland selection for XWayland");
+        }
+    }
+}
+
+impl PrimarySelectionHandler for FoxycatWm {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
+    }
 }
 
 impl ClientDndGrabHandler for FoxycatWm {}
@@ -76,6 +131,75 @@ impl ServerDndGrabHandler for FoxycatWm {}
 impl DataDeviceHandler for FoxycatWm {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device_state
+    }
+}
+
+//
+// XDG activation (FR-WM-015)
+//
+
+impl XdgActivationHandler for FoxycatWm {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        if data.timestamp.elapsed().as_secs() >= 10 {
+            return false;
+        }
+        if let Some((serial, seat)) = data.serial {
+            let Some(keyboard) = self.seat.get_keyboard() else {
+                return false;
+            };
+            Seat::from_resource(&seat) == Some(self.seat.clone())
+                && keyboard
+                    .last_enter()
+                    .map(|last_enter| serial.is_no_older_than(&last_enter))
+                    .unwrap_or(false)
+        } else {
+            true
+        }
+    }
+
+    fn request_activation(
+        &mut self,
+        _token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        if token_data.timestamp.elapsed().as_secs() < 10 {
+            self.activate_surface(&surface);
+        }
+    }
+}
+
+//
+// XWayland shell / keyboard grab integration, and X11 selection bridging
+//
+
+impl XWaylandShellHandler for FoxycatWm {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell_state
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, _wl_surface: WlSurface, surface: X11Surface) {
+        self.on_x11_surface_associated(&surface);
+    }
+}
+
+impl XWaylandKeyboardGrabHandler for FoxycatWm {
+    fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
+        if let Some(entry) = self
+            .toplevels
+            .iter()
+            .find(|entry| entry.window.target_wl_surface().as_ref() == Some(surface))
+        {
+            return entry.window.focus_target();
+        }
+        self.override_windows
+            .values()
+            .find(|window| window.target_wl_surface().as_ref() == Some(surface))
+            .and_then(|window| window.focus_target())
     }
 }
 
@@ -93,9 +217,13 @@ smithay::delegate_compositor!(FoxycatWm);
 smithay::delegate_output!(FoxycatWm);
 smithay::delegate_seat!(FoxycatWm);
 smithay::delegate_data_device!(FoxycatWm);
+smithay::delegate_primary_selection!(FoxycatWm);
 smithay::delegate_shm!(FoxycatWm);
 smithay::delegate_xdg_shell!(FoxycatWm);
 smithay::delegate_xdg_decoration!(FoxycatWm);
+smithay::delegate_xdg_activation!(FoxycatWm);
 smithay::delegate_layer_shell!(FoxycatWm);
 smithay::delegate_pointer_constraints!(FoxycatWm);
 smithay::delegate_viewporter!(FoxycatWm);
+smithay::delegate_xwayland_shell!(FoxycatWm);
+smithay::delegate_xwayland_keyboard_grab!(FoxycatWm);

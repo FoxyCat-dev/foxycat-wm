@@ -4,6 +4,7 @@
 //! enters a MoveSurfaceGrab state.
 
 use crate::FoxycatWm;
+use crate::focus::FocusTarget;
 use crate::window::ManagedWindow;
 use smithay::{
     input::pointer::{
@@ -12,7 +13,6 @@ use smithay::{
         GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point},
 };
 
@@ -27,7 +27,7 @@ impl PointerGrab<FoxycatWm> for MoveSurfaceGrab {
         &mut self,
         data: &mut FoxycatWm,
         handle: &mut PointerInnerHandle<'_, FoxycatWm>,
-        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        _focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
         // While the grab is active, no client has pointer focus
@@ -44,7 +44,7 @@ impl PointerGrab<FoxycatWm> for MoveSurfaceGrab {
         &mut self,
         data: &mut FoxycatWm,
         handle: &mut PointerInnerHandle<'_, FoxycatWm>,
-        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &RelativeMotionEvent,
     ) {
         handle.relative_motion(data, focus, event);

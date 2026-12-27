@@ -19,9 +19,13 @@ use smithay::{
     output::Output,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::seat::WaylandFocus,
+    xwayland::X11Surface,
 };
 
-use crate::decorations::{DecorationButton, Decorations, FrameHit};
+use crate::{
+    decorations::{DecorationButton, Decorations, FrameHit},
+    focus::FocusTarget,
+};
 
 smithay::backend::renderer::element::render_elements! {
     /// Render elements for managed windows: compositor-drawn window content
@@ -75,7 +79,7 @@ impl WindowDecoration {
     }
 
     fn refresh_from_window(&mut self, window: &Window) {
-        let size = window.geometry().size;
+        let size = window_content_size(window);
         let width = size.w.max(1);
         let height = size.h.max(1);
         if self.content_width != width || self.content_height != height {
@@ -109,7 +113,17 @@ impl WindowDecoration {
     }
 }
 
-/// A managed xdg toplevel window with optional compositor-drawn decorations.
+fn window_content_size(window: &Window) -> Size<i32, Logical> {
+    let size = if let Some(x11) = window.x11_surface() {
+        x11.geometry().size
+    } else {
+        window.geometry().size
+    };
+    Size::from((size.w.max(1), size.h.max(1)))
+}
+
+/// A managed toplevel window (xdg-shell or XWayland X11) with optional
+/// compositor-drawn server-side decorations.
 ///
 /// Clones share the same window and decoration state, making it cheap to store
 /// in the toplevel registry, the Smithay `Space`, and pointer grabs.
@@ -127,8 +141,55 @@ impl ManagedWindow {
         }
     }
 
+    /// Creates a managed X11 window; XWayland windows always receive
+    /// server-side decorations (FR-WM-011).
+    pub fn new_x11(x11: X11Surface, decorations: Arc<Decorations>) -> Self {
+        let window = Self::new(Window::new_x11_window(x11), decorations);
+        window.set_server_side(true);
+        window
+    }
+
     pub fn inner(&self) -> &Window {
         &self.inner
+    }
+
+    pub fn x11_surface(&self) -> Option<&X11Surface> {
+        self.inner.x11_surface()
+    }
+
+    pub fn is_x11(&self) -> bool {
+        self.inner.is_x11()
+    }
+
+    /// Wayland surface associated with this window, if any.
+    pub fn target_wl_surface(
+        &self,
+    ) -> Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface> {
+        self.inner.wl_surface().map(|surface| surface.into_owned())
+    }
+
+    /// Input (keyboard/pointer) focus target for this window.
+    pub fn focus_target(&self) -> Option<FocusTarget> {
+        if let Some(x11) = self.inner.x11_surface() {
+            Some(FocusTarget::X11Surface(x11.clone()))
+        } else {
+            self.target_wl_surface().map(FocusTarget::WlSurface)
+        }
+    }
+
+    /// Requests the client to close the window.
+    pub fn request_close(&self) {
+        if let Some(toplevel) = self.inner.toplevel() {
+            toplevel.send_close();
+        } else if let Some(x11) = self.inner.x11_surface()
+            && let Err(error) = x11.close()
+        {
+            tracing::warn!(
+                ?error,
+                window = x11.window_id(),
+                "failed to close X11 window"
+            );
+        }
     }
 
     pub fn server_side(&self) -> bool {

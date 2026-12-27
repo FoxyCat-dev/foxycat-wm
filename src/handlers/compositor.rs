@@ -11,8 +11,10 @@ use smithay::{
             CompositorClientState, CompositorHandler, CompositorState, get_parent,
             is_sync_subsurface,
         },
+        seat::WaylandFocus,
         shm::{ShmHandler, ShmState},
     },
+    xwayland::XWaylandClientData,
 };
 
 use super::xdg_shell;
@@ -23,7 +25,13 @@ impl CompositorHandler for FoxycatWm {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().unwrap().compositor_state
+        if let Some(data) = client.get_data::<ClientState>() {
+            &data.compositor_state
+        } else if let Some(data) = client.get_data::<XWaylandClientData>() {
+            &data.compositor_state
+        } else {
+            panic!("Wayland client has no compositor client state")
+        }
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -36,9 +44,11 @@ impl CompositorHandler for FoxycatWm {
             if let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == &root)
+                .find(|w| w.wl_surface().as_deref() == Some(&root))
             {
-                window.on_commit();
+                if !window.is_x11() {
+                    window.on_commit();
+                }
                 window.sync_content_size();
             }
         };

@@ -32,6 +32,7 @@ features = [
     "renderer_pixman",
     "wayland_frontend",
     "desktop",
+    "xwayland",
 ]
 
 # Shared crates consumed via pinned git revision (SPEC-COMMON-001 FR-COMMON-023).
