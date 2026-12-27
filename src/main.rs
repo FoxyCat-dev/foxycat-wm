@@ -1,11 +1,13 @@
 #![allow(irrefutable_let_patterns)]
 
 mod config;
+mod decorations;
 mod grabs;
 mod handlers;
 mod input;
 mod ipc_bridge;
 mod state;
+mod window;
 mod winit;
 mod workspaces;
 

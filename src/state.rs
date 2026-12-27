@@ -9,7 +9,7 @@ use foxycat_ipc::{
     ToplevelInfo as IpcToplevelInfo, error_codes,
 };
 use smithay::{
-    desktop::{LayerSurface, PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
+    desktop::{LayerSurface, PopupManager, Space, Window, layer_map_for_output},
     input::{Seat, SeatState, keyboard::XkbConfig},
     output::Output,
     reexports::{
@@ -18,7 +18,9 @@ use smithay::{
             channel::{Event as ChannelEvent, channel},
             generic::Generic,
         },
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
+        },
         wayland_server::{
             Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -39,7 +41,10 @@ use smithay::{
                 Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure,
                 WlrLayerShellHandler, WlrLayerShellState,
             },
-            xdg::{ToplevelSurface as XdgToplevelSurface, XdgShellState, XdgToplevelSurfaceData},
+            xdg::{
+                ToplevelSurface as XdgToplevelSurface, XdgShellState, XdgToplevelSurfaceData,
+                decoration::XdgDecorationState,
+            },
         },
         shm::ShmState,
         socket::ListeningSocketSource,
@@ -48,7 +53,10 @@ use smithay::{
 };
 
 use crate::config::{CompiledKeybinding, KeyAction, Modifiers, WmConfig};
+use crate::decorations::{DecorationButton, Decorations, FrameHit};
+use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::ipc_bridge::{IpcCommandRequest, WmIpcHandler};
+use crate::window::ManagedWindow;
 use crate::workspaces::{WorkspaceDiff, WorkspaceError, Workspaces};
 
 /// Layout state applied to a managed toplevel by window-management actions.
@@ -65,8 +73,10 @@ pub enum WindowLayout {
 #[derive(Debug, Clone)]
 pub struct ToplevelEntry {
     pub id: u64,
-    pub window: Window,
+    pub window: ManagedWindow,
     pub workspace_id: u64,
+    /// Top-left of the window frame (including server-side titlebar) in space
+    /// coordinates. For CSD-only windows this equals the content origin.
     pub location: Point<i32, Logical>,
     pub restore_location: Option<Point<i32, Logical>>,
     pub layout: WindowLayout,
@@ -77,7 +87,7 @@ pub struct FoxycatWm {
     pub socket_name: OsString,
     pub display_handle: DisplayHandle,
 
-    pub space: Space<Window>,
+    pub space: Space<ManagedWindow>,
     pub loop_signal: LoopSignal,
 
     // Window-management state
@@ -89,6 +99,8 @@ pub struct FoxycatWm {
     focus_history: Vec<u64>,
     minimized: HashSet<u64>,
     next_toplevel_id: u64,
+    decorations: Arc<Decorations>,
+    last_titlebar_click: Option<(u64, u32, Point<f64, Logical>)>,
 
     // IPC integration
     ipc_handle: Option<ServerHandle>,
@@ -97,6 +109,7 @@ pub struct FoxycatWm {
     // Smithay protocol state
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     pub viewporter_state: ViewporterState,
@@ -128,6 +141,7 @@ impl FoxycatWm {
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
@@ -187,6 +201,7 @@ impl FoxycatWm {
 
         let socket_name = Self::init_wayland_listener(display, event_loop);
         let loop_signal = event_loop.get_signal();
+        let decorations = Arc::new(Decorations::new(foxycat_theme::Theme::default()));
 
         Self {
             start_time,
@@ -201,11 +216,14 @@ impl FoxycatWm {
             focus_history: Vec::new(),
             minimized: HashSet::new(),
             next_toplevel_id: 1,
+            decorations,
+            last_titlebar_click: None,
             ipc_handle,
             _ipc_server: ipc_server,
             socket_name,
             compositor_state,
             xdg_shell_state,
+            xdg_decoration_state,
             layer_shell_state,
             shm_state,
             viewporter_state,
@@ -258,17 +276,69 @@ impl FoxycatWm {
         socket_name
     }
 
+    /// Returns the topmost managed window under `pos` with its frame origin
+    /// and decoration/content hit test.
+    pub(crate) fn decoration_target_at(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(ManagedWindow, Point<i32, Logical>, FrameHit)> {
+        let (window, origin) = self.space.element_under(pos)?;
+        let local = pos - origin.to_f64();
+        let hit = window.hit_test(local);
+        Some((window.clone(), origin, hit))
+    }
+
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space
-            .element_under(pos)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(s, p)| (s, (p + location).to_f64()))
-            })
+        let (window, origin) = self.space.element_under(pos)?;
+        let local = pos - origin.to_f64();
+        let hit = window.hit_test(local);
+        if hit != FrameHit::Content {
+            return None;
+        }
+        window
+            .surface_under_content(local)
+            .map(|(surface, point)| (surface, (point + origin).to_f64()))
+    }
+
+    /// Updates hovered decoration buttons for pointer motion.
+    pub(crate) fn update_decoration_hover(&self, pos: Point<f64, Logical>) {
+        let target = self.decoration_target_at(pos);
+        for entry in &self.toplevels {
+            let hovered = match &target {
+                Some((window, _, FrameHit::Button(button))) if window == &entry.window => {
+                    Some(*button)
+                }
+                _ => None,
+            };
+            entry.window.set_hovered(hovered);
+        }
+    }
+
+    /// Re-syncs registry locations from the space after compositor-initiated
+    /// moves/resizes.
+    pub(crate) fn sync_toplevel_locations(&mut self) {
+        for entry in &mut self.toplevels {
+            if let Some(location) = self.space.element_location(&entry.window) {
+                entry.location = location;
+            }
+        }
+    }
+
+    pub(crate) fn update_toplevel_location(
+        &mut self,
+        window: &ManagedWindow,
+        location: Point<i32, Logical>,
+    ) {
+        if let Some(entry) = self
+            .toplevels
+            .iter_mut()
+            .find(|entry| entry.window == *window)
+        {
+            entry.location = location;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -338,7 +408,10 @@ impl FoxycatWm {
     }
 
     pub(crate) fn register_toplevel(&mut self, surface: XdgToplevelSurface) {
-        let window = Window::new_wayland_window(surface);
+        let window = ManagedWindow::new(
+            Window::new_wayland_window(surface),
+            self.decorations.clone(),
+        );
         let id = self.next_toplevel_id;
         self.next_toplevel_id += 1;
 
@@ -355,6 +428,8 @@ impl FoxycatWm {
             restore_location: None,
             layout: WindowLayout::Floating,
         };
+        let (_, title) = Self::window_identity(&entry.window);
+        entry.window.set_title(title);
         let info = Self::toplevel_info(&entry);
         self.toplevels.push(entry);
         if let Some(handle) = &self.ipc_handle {
@@ -374,10 +449,47 @@ impl FoxycatWm {
         }) else {
             return;
         };
+        let (_, title) = Self::window_identity(&self.toplevels[position].window);
+        self.toplevels[position].window.set_title(title);
         let info = Self::toplevel_info(&self.toplevels[position]);
         if let Some(handle) = &self.ipc_handle {
             handle.upsert_toplevel(info);
         }
+    }
+
+    /// Called when a client requests `zxdg_toplevel_decoration_v1` or asks for
+    /// a mode. FoxyCat always answers with server-side decorations for such
+    /// clients (FR-WM-011).
+    pub(crate) fn apply_server_side_decoration(
+        &mut self,
+        toplevel: &XdgToplevelSurface,
+        requested_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+    ) {
+        let surface = toplevel.wl_surface();
+        if let Some(entry) = self.toplevels.iter().find(|entry| {
+            entry
+                .window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+        }) {
+            let was_server_side = entry.window.server_side();
+            entry.window.set_server_side(true);
+            entry.window.sync_content_size();
+            if !was_server_side {
+                tracing::info!(
+                    toplevel_id = entry.id,
+                    requested_mode = ?requested_mode,
+                    "xdg-decoration negotiated: server-side decorations enabled"
+                );
+            }
+        }
+        if let Some(mode) = requested_mode {
+            tracing::debug!(?mode, "client requested decoration mode; using server-side");
+        }
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_pending_configure();
     }
 
     pub(crate) fn on_toplevel_destroyed(&mut self, surface: &WlSurface) {
@@ -467,7 +579,7 @@ impl FoxycatWm {
         true
     }
 
-    pub(crate) fn focus_window(&mut self, window: &Window, serial: Serial) {
+    pub(crate) fn focus_window(&mut self, window: &ManagedWindow, serial: Serial) {
         let Some(id) = self
             .toplevels
             .iter()
@@ -480,13 +592,17 @@ impl FoxycatWm {
         self.set_focus_by_id(Some(id), serial);
     }
 
+    pub(crate) fn freeze_titlebar_hover(&self, window: &ManagedWindow) {
+        window.set_hovered(None);
+    }
+
     // ---------------------------------------------------------------------
     // Workspaces and IPC command handling
     // ---------------------------------------------------------------------
 
     fn sync_space_visibility(&mut self) {
         let active = self.workspaces.active_id();
-        let updates: Vec<(u64, Window, Point<i32, Logical>, bool)> = self
+        let updates: Vec<(u64, ManagedWindow, Point<i32, Logical>, bool)> = self
             .toplevels
             .iter()
             .map(|entry| {
@@ -733,6 +849,12 @@ impl FoxycatWm {
             return;
         };
         let window = self.toplevels[index].window.clone();
+        // Frame target rect -> configure content size by subtracting the
+        // server-side titlebar height (0 for CSD-only clients).
+        let content_size = size.map(|frame| {
+            let titlebar = window.titlebar_height();
+            Size::from((frame.w.max(1), (frame.h - titlebar).max(1)))
+        });
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Maximized);
@@ -746,15 +868,15 @@ impl FoxycatWm {
                     }
                     WindowLayout::Maximized => {
                         state.states.set(xdg_toplevel::State::Maximized);
-                        state.size = size;
+                        state.size = content_size;
                     }
                     WindowLayout::SnappedLeft => {
                         state.states.set(xdg_toplevel::State::TiledLeft);
-                        state.size = size;
+                        state.size = content_size;
                     }
                     WindowLayout::SnappedRight => {
                         state.states.set(xdg_toplevel::State::TiledRight);
-                        state.size = size;
+                        state.size = content_size;
                     }
                 }
             });
@@ -777,10 +899,7 @@ impl FoxycatWm {
         self.configure_layout(id, WindowLayout::Floating, location, None);
     }
 
-    fn toggle_maximize_focused(&mut self) {
-        let Some(id) = self.focused_toplevel else {
-            return;
-        };
+    fn toggle_maximize_toplevel(&mut self, id: u64) {
         let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
             return;
         };
@@ -797,6 +916,12 @@ impl FoxycatWm {
         };
         self.toplevels[index].layout = WindowLayout::Maximized;
         self.configure_layout(id, WindowLayout::Maximized, Some(area.loc), Some(area.size));
+    }
+
+    fn toggle_maximize_focused(&mut self) {
+        if let Some(id) = self.focused_toplevel {
+            self.toggle_maximize_toplevel(id);
+        }
     }
 
     fn snap_focused(&mut self, left: bool) {
@@ -833,18 +958,163 @@ impl FoxycatWm {
         self.configure_layout(id, target, Some(location), Some(size));
     }
 
-    fn minimize_focused(&mut self) {
-        let Some(id) = self.focused_toplevel else {
-            return;
-        };
+    fn minimize_toplevel(&mut self, id: u64) {
         let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
             return;
         };
         let window = self.toplevels[index].window.clone();
         self.space.unmap_elem(&window);
         self.minimized.insert(id);
-        let serial = SERIAL_COUNTER.next_serial();
-        self.set_focus_by_id(None, serial);
+        if self.focused_toplevel == Some(id) {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.set_focus_by_id(None, serial);
+        }
+    }
+
+    fn minimize_focused(&mut self) {
+        if let Some(id) = self.focused_toplevel {
+            self.minimize_toplevel(id);
+        }
+    }
+
+    /// Applies a click on a server-side titlebar control button.
+    pub(crate) fn activate_decoration_button(
+        &mut self,
+        window: &ManagedWindow,
+        button: DecorationButton,
+    ) {
+        let Some(id) = self
+            .toplevels
+            .iter()
+            .find(|entry| entry.window == *window)
+            .map(|entry| entry.id)
+        else {
+            return;
+        };
+        match button {
+            DecorationButton::Close => {
+                self.close_toplevel_id(id);
+            }
+            DecorationButton::Minimize => self.minimize_toplevel(id),
+            DecorationButton::Maximize => self.toggle_maximize_toplevel(id),
+        }
+    }
+
+    /// Handles a double-click on the server-side titlebar.
+    pub(crate) fn toggle_maximize_window(&mut self, window: &ManagedWindow) {
+        if let Some(id) = self
+            .toplevels
+            .iter()
+            .find(|entry| entry.window == *window)
+            .map(|entry| entry.id)
+        {
+            self.toggle_maximize_toplevel(id);
+        }
+    }
+
+    /// Starts compositor-side decoration dragging/resizing/titlebar clicks.
+    /// Returns true when the pointer press was consumed by a decoration.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_decoration_pointer_press(
+        &mut self,
+        window: &ManagedWindow,
+        origin: Point<i32, Logical>,
+        hit: FrameHit,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        button: u32,
+        serial: Serial,
+        time: u32,
+    ) -> bool {
+        const BTN_LEFT: u32 = 0x110;
+        if hit == FrameHit::Content {
+            return false;
+        }
+        if button != BTN_LEFT {
+            return true;
+        }
+        let position = pointer.current_location();
+        match hit {
+            FrameHit::Button(button) => {
+                self.activate_decoration_button(window, button);
+                self.last_titlebar_click = None;
+                self.freeze_titlebar_hover(window);
+            }
+            FrameHit::Resize(edges) => {
+                self.last_titlebar_click = None;
+                let start_data = smithay::input::pointer::GrabStartData {
+                    focus: None,
+                    button,
+                    location: position,
+                };
+                let initial_rect = Rectangle::new(origin, window.frame_size());
+                let grab = ResizeSurfaceGrab::start(
+                    start_data,
+                    window.clone(),
+                    edges,
+                    initial_rect,
+                    window.titlebar_height(),
+                );
+                pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+                pointer.button(
+                    self,
+                    &smithay::input::pointer::ButtonEvent {
+                        button,
+                        state: smithay::backend::input::ButtonState::Pressed,
+                        serial,
+                        time,
+                    },
+                );
+            }
+            FrameHit::Titlebar => {
+                let window_id = self
+                    .toplevels
+                    .iter()
+                    .find(|entry| entry.window == *window)
+                    .map(|entry| entry.id);
+                let double_click = match (window_id, self.last_titlebar_click) {
+                    (Some(id), Some((last_id, last_time, last_pos))) => {
+                        last_id == id
+                            && time.saturating_sub(last_time) <= 500
+                            && ((position.x - last_pos.x).powi(2)
+                                + (position.y - last_pos.y).powi(2))
+                            .sqrt()
+                                < 12.0
+                    }
+                    _ => false,
+                };
+                if double_click {
+                    self.last_titlebar_click = None;
+                    self.toggle_maximize_window(window);
+                    self.freeze_titlebar_hover(window);
+                    return true;
+                }
+                if let Some(id) = window_id {
+                    self.last_titlebar_click = Some((id, time, position));
+                }
+                let start_data = smithay::input::pointer::GrabStartData {
+                    focus: None,
+                    button,
+                    location: position,
+                };
+                let grab = MoveSurfaceGrab {
+                    start_data,
+                    window: window.clone(),
+                    initial_window_location: origin,
+                };
+                pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+                pointer.button(
+                    self,
+                    &smithay::input::pointer::ButtonEvent {
+                        button,
+                        state: smithay::backend::input::ButtonState::Pressed,
+                        serial,
+                        time,
+                    },
+                );
+            }
+            FrameHit::Content => return false,
+        }
+        true
     }
 
     fn restore_or_minimize_focused(&mut self) {

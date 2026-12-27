@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 bitflags = "2"
+fontdb = "0.24"
+fontdue = "0.9"
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -21,13 +23,18 @@ features = ["backend_winit", "wayland_frontend", "desktop"]
 # Shared crates consumed via pinned git revision (SPEC-COMMON-001 FR-COMMON-023).
 [dependencies.foxycat-config]
 git = "https://github.com/FoxyCat-dev/foxycat-common"
-rev = "6cdf65696f5a45ffcfa2b68c26baa083b703af7e"
+rev = "784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa"
 package = "foxycat-config"
 
 [dependencies.foxycat-ipc]
 git = "https://github.com/FoxyCat-dev/foxycat-common"
-rev = "6cdf65696f5a45ffcfa2b68c26baa083b703af7e"
+rev = "784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa"
 package = "foxycat-ipc"
+
+[dependencies.foxycat-theme]
+git = "https://github.com/FoxyCat-dev/foxycat-common"
+rev = "784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa"
+package = "foxycat-theme"
 
 [dev-dependencies]
 tempfile = "3"

@@ -74,6 +74,9 @@ impl FoxycatWm {
                     },
                 );
                 pointer.frame(self);
+                if !pointer.is_grabbed() {
+                    self.update_decoration_hover(pos);
+                }
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();
@@ -81,28 +84,34 @@ impl FoxycatWm {
 
                 let button = event.button_code();
                 let button_state = event.state();
+                let time = event.time() as u32;
+                let mut consumed = false;
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
-                    if let Some(window) = self
-                        .space
-                        .element_under(pointer.current_location())
-                        .map(|(window, _)| window.clone())
-                    {
+                    let position = pointer.current_location();
+                    if let Some((window, origin, hit)) = self.decoration_target_at(position) {
                         self.focus_window(&window, serial);
+                        if hit != crate::decorations::FrameHit::Content {
+                            consumed = self.handle_decoration_pointer_press(
+                                &window, origin, hit, &pointer, button, serial, time,
+                            );
+                        }
                     } else {
                         self.set_focus_by_id(None, serial);
                     }
-                };
+                }
 
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        button,
-                        state: button_state,
-                        serial,
-                        time: event.time() as u32,
-                    },
-                );
+                if !consumed {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: button_state,
+                            serial,
+                            time,
+                        },
+                    );
+                }
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {

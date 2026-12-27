@@ -1,0 +1,735 @@
+//! FoxyCat server-side window decorations (SPEC-WM-001 FR-WM-011).
+//!
+//! Decorations are drawn by the compositor from `foxycat-theme` tokens and the
+//! bundled FoxyCat symbolic icon set (close/minimize/maximize). This module
+//! owns the pure rendering and hit-testing logic so it can be unit tested
+//! without a Wayland display; [`crate::window::ManagedWindow`] wires it into
+//! Smithay's space and render elements.
+
+use foxycat_theme::{Color, Theme, decode_bundled_icon};
+use smithay::utils::{Logical, Point, Rectangle, Size};
+
+use crate::grabs::resize_grab::ResizeEdge;
+
+/// Window control buttons drawn in the titlebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecorationButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Result of hit-testing a point relative to the top-left of a window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameHit {
+    /// Inside the client content area (below the titlebar).
+    Content,
+    /// On the titlebar background (drag/double-click area).
+    Titlebar,
+    /// On one of the titlebar control buttons.
+    Button(DecorationButton),
+    /// On a resize border.
+    Resize(ResizeEdge),
+}
+
+struct DecodedIcon {
+    width: i32,
+    height: i32,
+    rgba: Vec<u8>,
+}
+
+struct DecorationIcons {
+    minimize: DecodedIcon,
+    maximize: DecodedIcon,
+    close: DecodedIcon,
+}
+
+impl DecorationIcons {
+    fn load(theme: &Theme) -> Self {
+        let load = |icon_ref: &foxycat_theme::IconRef| -> DecodedIcon {
+            let decoded = foxycat_theme::bundled_icon_for(icon_ref)
+                .and_then(|asset| decode_bundled_icon(asset).ok())
+                .unwrap_or(foxycat_theme::DecodedIcon {
+                    token: "fallback",
+                    width: 0,
+                    height: 0,
+                    rgba: Vec::new(),
+                });
+            DecodedIcon {
+                width: decoded.width as i32,
+                height: decoded.height as i32,
+                rgba: decoded.rgba,
+            }
+        };
+        Self {
+            minimize: load(&theme.icons.minimize),
+            maximize: load(&theme.icons.maximize),
+            close: load(&theme.icons.close),
+        }
+    }
+}
+
+/// Shared decoration renderer and metrics, built once from the active theme.
+pub struct Decorations {
+    theme: Theme,
+    font: Option<fontdue::Font>,
+    titlebar_height: i32,
+    hit_margin: i32,
+    icons: DecorationIcons,
+}
+
+impl Decorations {
+    /// Builds decoration resources from the theme tokens and bundled icons.
+    pub fn new(theme: Theme) -> Self {
+        let font = load_ui_font(&theme);
+        let titlebar_height =
+            (theme.typography.line_height_body + 2.0 * theme.spacing.medium).ceil() as i32;
+        let titlebar_height = titlebar_height.max(24);
+        let hit_margin = (theme.spacing.small.max(4.0)).ceil() as i32;
+        Self {
+            icons: DecorationIcons::load(&theme),
+            theme,
+            font,
+            titlebar_height,
+            hit_margin,
+        }
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Height of the server-side titlebar in logical pixels.
+    pub fn titlebar_height(&self) -> i32 {
+        self.titlebar_height
+    }
+
+    /// Width of the invisible resize-border hit band in logical pixels.
+    pub fn hit_margin(&self) -> i32 {
+        self.hit_margin
+    }
+
+    #[cfg(test)]
+    fn has_font(&self) -> bool {
+        self.font.is_some()
+    }
+
+    fn button_size(&self) -> i32 {
+        (self.titlebar_height - 2 * self.theme.spacing.small as i32).max(1)
+    }
+
+    fn button_gap(&self) -> i32 {
+        self.theme.spacing.xs.ceil() as i32
+    }
+
+    fn button_margin(&self) -> i32 {
+        self.theme.spacing.small.ceil() as i32
+    }
+
+    /// Geometry of the three titlebar buttons in frame-local logical
+    /// coordinates, ordered minimize, maximize, close.
+    pub fn button_rects(
+        &self,
+        frame_width: i32,
+    ) -> [(DecorationButton, Rectangle<i32, Logical>); 3] {
+        let size = self.button_size();
+        let gap = self.button_gap();
+        let margin = self.button_margin();
+        let y = margin;
+        let close_x = (frame_width - margin - size).max(0);
+        let maximize_x = (close_x - gap - size).max(0);
+        let minimize_x = (maximize_x - gap - size).max(0);
+        [
+            (
+                DecorationButton::Minimize,
+                Rectangle::new(Point::from((minimize_x, y)), Size::from((size, size))),
+            ),
+            (
+                DecorationButton::Maximize,
+                Rectangle::new(Point::from((maximize_x, y)), Size::from((size, size))),
+            ),
+            (
+                DecorationButton::Close,
+                Rectangle::new(Point::from((close_x, y)), Size::from((size, size))),
+            ),
+        ]
+    }
+
+    /// Hit-tests a frame-local logical point. For client-side-decorated
+    /// windows (`server_side == false`) every point belongs to the client.
+    pub fn hit_test(
+        &self,
+        frame_size: Size<i32, Logical>,
+        local: Point<f64, Logical>,
+        server_side: bool,
+    ) -> FrameHit {
+        if !server_side {
+            return FrameHit::Content;
+        }
+        if local.x < 0.0
+            || local.y < 0.0
+            || local.x >= f64::from(frame_size.w)
+            || local.y >= f64::from(frame_size.h)
+        {
+            return FrameHit::Content;
+        }
+        let margin = f64::from(self.hit_margin);
+        let mut edges = ResizeEdge::empty();
+        if local.x < margin {
+            edges |= ResizeEdge::LEFT;
+        }
+        if local.x >= f64::from(frame_size.w) - margin {
+            edges |= ResizeEdge::RIGHT;
+        }
+        if local.y < margin {
+            edges |= ResizeEdge::TOP;
+        }
+        if local.y >= f64::from(frame_size.h) - margin {
+            edges |= ResizeEdge::BOTTOM;
+        }
+        if !edges.is_empty() {
+            return FrameHit::Resize(edges);
+        }
+        if local.y < f64::from(self.titlebar_height) {
+            let point = Point::from((local.x.floor() as i32, local.y.floor() as i32));
+            for (button, rect) in self.button_rects(frame_size.w) {
+                if rect.contains(point) {
+                    return FrameHit::Button(button);
+                }
+            }
+            return FrameHit::Titlebar;
+        }
+        FrameHit::Content
+    }
+
+    /// Renders the titlebar into `out` as straight-alpha RGBA pixels.
+    pub fn render_titlebar(
+        &self,
+        title: &str,
+        width: i32,
+        active: bool,
+        hovered: Option<DecorationButton>,
+        out: &mut [u8],
+    ) {
+        let width = width.max(1);
+        let height = self.titlebar_height;
+        out.fill(0);
+        if out.len() < (width * height * 4) as usize {
+            return;
+        }
+        let colors = &self.theme.colors;
+        let surface = if active {
+            colors.surface
+        } else {
+            mix(colors.surface, colors.background, 0.35)
+        };
+        let corner_radius = (self.theme.radii.medium.round() as i32)
+            .min(height / 2)
+            .min(width / 2);
+
+        // Background with rounded top corners (bottom stays square so it
+        // meets the client content cleanly).
+        for y in 0..height {
+            for x in 0..width {
+                let coverage = top_corner_coverage(x, y, width, height, corner_radius);
+                if coverage > 0.0 {
+                    blend(out, width, x, y, surface, coverage);
+                }
+            }
+        }
+
+        // Top accent line (active) or border line (inactive), clipped to the
+        // rounded corners.
+        let accent = if active {
+            colors.primary
+        } else {
+            colors.border
+        };
+        let accent_height = if active { 2 } else { 1 };
+        for y in 0..accent_height.min(height) {
+            for x in 0..width {
+                let coverage = top_corner_coverage(x, y, width, height, corner_radius);
+                if coverage > 0.0 {
+                    blend(out, width, x, y, accent, coverage);
+                }
+            }
+        }
+
+        // Bottom separator line.
+        let separator_y = height - 1;
+        let separator = if active {
+            colors.border
+        } else {
+            mix(colors.border, surface, 0.45)
+        };
+        for x in 0..width {
+            blend(out, width, x, separator_y, separator, 1.0);
+        }
+
+        let buttons = self.button_rects(width);
+        let buttons_left = buttons[0].1.loc.x;
+        let text_left =
+            self.theme.spacing.medium.ceil() as i32 + self.theme.spacing.small.ceil() as i32;
+        let text_right = (buttons_left - self.theme.spacing.medium.ceil() as i32).max(text_left);
+        let text_color = if active {
+            colors.text
+        } else {
+            colors.text_muted
+        };
+        if self.font.is_some() && !title.is_empty() && text_right > text_left {
+            self.draw_title(
+                out,
+                width,
+                height,
+                title,
+                text_left,
+                text_right - text_left,
+                text_color,
+            );
+        }
+
+        for (button, rect) in buttons {
+            let is_hovered = hovered == Some(button);
+            let (background, icon_color) = if is_hovered {
+                match button {
+                    DecorationButton::Close => (Some(colors.error), colors.on_primary),
+                    DecorationButton::Minimize | DecorationButton::Maximize => {
+                        (Some(colors.primary), colors.on_primary)
+                    }
+                }
+            } else {
+                (
+                    None,
+                    if active {
+                        colors.text
+                    } else {
+                        colors.text_muted
+                    },
+                )
+            };
+            if let Some(background) = background {
+                fill_rounded_rect(out, width, height, rect, self.theme.radii.small, background);
+            }
+            let icon = match button {
+                DecorationButton::Minimize => &self.icons.minimize,
+                DecorationButton::Maximize => &self.icons.maximize,
+                DecorationButton::Close => &self.icons.close,
+            };
+            draw_icon_centered(out, width, height, rect, icon, icon_color);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_title(
+        &self,
+        out: &mut [u8],
+        width: i32,
+        height: i32,
+        title: &str,
+        left: i32,
+        max_width: i32,
+        color: Color,
+    ) {
+        let Some(font) = &self.font else {
+            return;
+        };
+        let font_size = self.theme.typography.font_size_body;
+        let text = elide_text(font, title, font_size, max_width);
+        if text.is_empty() {
+            return;
+        }
+        let line = font.horizontal_line_metrics(font_size);
+        let baseline = match line {
+            Some(line) => {
+                ((height as f32 - (line.ascent - line.descent)) / 2.0 + line.ascent).round() as i32
+            }
+            None => (height as f32 * 0.75).round() as i32,
+        };
+        let mut pen_x = left as f32;
+        for ch in text.chars() {
+            let (metrics, coverage) = font.rasterize(ch, font_size);
+            let glyph_x = pen_x.round() as i32 + metrics.xmin;
+            let glyph_top = baseline - (metrics.ymin + metrics.height as i32);
+            let glyph_width = metrics.width as i32;
+            let glyph_height = metrics.height as i32;
+            for gy in 0..glyph_height {
+                let y = glyph_top + gy;
+                if y < 0 || y >= height || y <= 1 || y >= height - 1 {
+                    continue;
+                }
+                for gx in 0..glyph_width {
+                    let x = glyph_x + gx;
+                    if x < left || x >= left + max_width || x < 0 || x >= width {
+                        continue;
+                    }
+                    let alpha = coverage[(gy * glyph_width + gx) as usize];
+                    if alpha == 0 {
+                        continue;
+                    }
+                    blend(out, width, x, y, color, f32::from(alpha) / 255.0);
+                }
+            }
+            pen_x += metrics.advance_width;
+        }
+    }
+}
+
+fn load_ui_font(theme: &Theme) -> Option<fontdue::Font> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let family = theme.typography.font_family_ui.as_str();
+    let query = fontdb::Query {
+        families: &[fontdb::Family::Name(family)],
+        weight: fontdb::Weight(theme.typography.font_weight_regular),
+        ..Default::default()
+    };
+    let id = db.query(&query).or_else(|| {
+        db.query(&fontdb::Query {
+            families: &[fontdb::Family::SansSerif],
+            weight: fontdb::Weight(theme.typography.font_weight_regular),
+            ..Default::default()
+        })
+    })?;
+    db.with_face_data(id, |data, face_index| {
+        fontdue::Font::from_bytes(
+            data,
+            fontdue::FontSettings {
+                collection_index: face_index,
+                ..Default::default()
+            },
+        )
+        .ok()
+    })?
+}
+
+fn elide_text(font: &fontdue::Font, text: &str, font_size: f32, max_width: i32) -> String {
+    if max_width <= 0 {
+        return String::new();
+    }
+    let max_width = max_width as f32;
+    let full_width: f32 = text
+        .chars()
+        .map(|ch| font.metrics(ch, font_size).advance_width)
+        .sum();
+    if full_width <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = '…';
+    let ellipsis_width = font.metrics(ellipsis, font_size).advance_width;
+    if ellipsis_width > max_width {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut width = ellipsis_width;
+    for ch in text.chars() {
+        let advance = font.metrics(ch, font_size).advance_width;
+        if width + advance > max_width {
+            break;
+        }
+        result.push(ch);
+        width += advance;
+    }
+    result.push(ellipsis);
+    result
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let mix_channel = |x: u8, y: u8| -> u8 {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color {
+        r: mix_channel(a.r, b.r),
+        g: mix_channel(a.g, b.g),
+        b: mix_channel(a.b, b.b),
+        a: mix_channel(a.a, b.a),
+    }
+}
+
+fn top_corner_coverage(x: i32, y: i32, width: i32, _height: i32, radius: i32) -> f32 {
+    if radius <= 0 || y >= radius {
+        return 1.0;
+    }
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+    let r = radius as f32;
+    let center_x = if px < r {
+        r
+    } else if px > width as f32 - r {
+        width as f32 - r
+    } else {
+        return 1.0;
+    };
+    let center_y = r;
+    let distance = ((px - center_x).powi(2) + (py - center_y).powi(2)).sqrt();
+    (r + 0.5 - distance).clamp(0.0, 1.0)
+}
+
+fn blend(out: &mut [u8], width: i32, x: i32, y: i32, color: Color, coverage: f32) {
+    if coverage <= 0.0 {
+        return;
+    }
+    let index = ((y * width + x) * 4) as usize;
+    if index + 3 >= out.len() {
+        return;
+    }
+    let src_a = (f32::from(color.a) / 255.0) * coverage.clamp(0.0, 1.0);
+    if src_a <= 0.0 {
+        return;
+    }
+    let dst_r = f32::from(out[index]);
+    let dst_g = f32::from(out[index + 1]);
+    let dst_b = f32::from(out[index + 2]);
+    let dst_a = f32::from(out[index + 3]) / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a <= 0.0 {
+        return;
+    }
+    let hs = |src: u8, dst: f32| -> u8 {
+        ((f32::from(src) * src_a + dst * dst_a * (1.0 - src_a)) / out_a)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    out[index] = hs(color.r, dst_r);
+    out[index + 1] = hs(color.g, dst_g);
+    out[index + 2] = hs(color.b, dst_b);
+    out[index + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn fill_rounded_rect(
+    out: &mut [u8],
+    width: i32,
+    height: i32,
+    rect: Rectangle<i32, Logical>,
+    radius: f32,
+    color: Color,
+) {
+    for y in rect.loc.y.max(0)..(rect.loc.y + rect.size.h).min(height) {
+        for x in rect.loc.x.max(0)..(rect.loc.x + rect.size.w).min(width) {
+            let coverage = rounded_rect_coverage(x, y, rect, radius);
+            if coverage > 0.0 {
+                blend(out, width, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+fn rounded_rect_coverage(x: i32, y: i32, rect: Rectangle<i32, Logical>, radius: f32) -> f32 {
+    let cx = x as f32 + 0.5;
+    let cy = y as f32 + 0.5;
+    let half_w = rect.size.w as f32 / 2.0;
+    let half_h = rect.size.h as f32 / 2.0;
+    let center_x = rect.loc.x as f32 + half_w;
+    let center_y = rect.loc.y as f32 + half_h;
+    let r = radius.min(half_w).min(half_h).max(0.0);
+    let qx = (cx - center_x).abs() - (half_w - r);
+    let qy = (cy - center_y).abs() - (half_h - r);
+    let distance = qx.max(0.0).powi(2) + qy.max(0.0).powi(2);
+    let distance = distance.sqrt() + qx.max(qy).min(0.0) - r;
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
+fn draw_icon_centered(
+    out: &mut [u8],
+    width: i32,
+    height: i32,
+    rect: Rectangle<i32, Logical>,
+    icon: &DecodedIcon,
+    color: Color,
+) {
+    if icon.width <= 0 || icon.height <= 0 {
+        return;
+    }
+    let x0 = rect.loc.x + (rect.size.w - icon.width) / 2;
+    let y0 = rect.loc.y + (rect.size.h - icon.height) / 2;
+    for iy in 0..icon.height {
+        let y = y0 + iy;
+        if y < 0 || y >= height {
+            continue;
+        }
+        for ix in 0..icon.width {
+            let x = x0 + ix;
+            if x < 0 || x >= width {
+                continue;
+            }
+            let pixel_index = ((iy * icon.width + ix) * 4) as usize;
+            let alpha = icon.rgba[pixel_index + 3];
+            if alpha == 0 {
+                continue;
+            }
+            blend(out, width, x, y, color, f32::from(alpha) / 255.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decorations() -> Decorations {
+        Decorations::new(Theme::default())
+    }
+
+    #[test]
+    fn titlebar_height_and_buttons_follow_theme_tokens() {
+        let deco = decorations();
+        let theme = Theme::default();
+        let expected_height =
+            (theme.typography.line_height_body + 2.0 * theme.spacing.medium).ceil() as i32;
+        assert_eq!(deco.titlebar_height(), expected_height);
+
+        let rects = deco.button_rects(320);
+        assert_eq!(
+            rects.map(|(button, _)| button),
+            [
+                DecorationButton::Minimize,
+                DecorationButton::Maximize,
+                DecorationButton::Close,
+            ]
+        );
+        // Close is right-most, buttons inside the titlebar and non-overlapping.
+        assert!(rects[0].1.loc.x < rects[1].1.loc.x);
+        assert!(rects[1].1.loc.x < rects[2].1.loc.x);
+        assert!(
+            rects[2].1.loc.x + rects[2].1.size.w <= 320,
+            "close button stays inside frame"
+        );
+        for (_, rect) in rects {
+            assert!(rect.loc.y >= 0);
+            assert!(rect.loc.y + rect.size.h <= deco.titlebar_height());
+        }
+        assert!(
+            rects[0].1.loc.x + rects[0].1.size.w <= rects[1].1.loc.x,
+            "minimize/maximize do not overlap"
+        );
+    }
+
+    #[test]
+    fn hit_testing_distinguishes_buttons_titlebar_borders_and_content() {
+        let deco = decorations();
+        let frame = Size::from((320, 240));
+        for (button, rect) in deco.button_rects(frame.w) {
+            let center = Point::from((
+                f64::from(rect.loc.x) + f64::from(rect.size.w) / 2.0,
+                f64::from(rect.loc.y) + f64::from(rect.size.h) / 2.0,
+            ));
+            assert_eq!(deco.hit_test(frame, center, true), FrameHit::Button(button));
+        }
+        // Middle of the titlebar is a drag region.
+        assert_eq!(
+            deco.hit_test(frame, Point::from((80.0, 12.0)), true),
+            FrameHit::Titlebar
+        );
+        // Edges/corners resize.
+        assert_eq!(
+            deco.hit_test(frame, Point::from((1.0, 100.0)), true),
+            FrameHit::Resize(ResizeEdge::LEFT)
+        );
+        assert_eq!(
+            deco.hit_test(frame, Point::from((319.0, 100.0)), true),
+            FrameHit::Resize(ResizeEdge::RIGHT)
+        );
+        assert_eq!(
+            deco.hit_test(frame, Point::from((100.0, 1.0)), true),
+            FrameHit::Resize(ResizeEdge::TOP)
+        );
+        assert_eq!(
+            deco.hit_test(frame, Point::from((100.0, 239.0)), true),
+            FrameHit::Resize(ResizeEdge::BOTTOM)
+        );
+        assert_eq!(
+            deco.hit_test(frame, Point::from((1.0, 1.0)), true),
+            FrameHit::Resize(ResizeEdge::TOP | ResizeEdge::LEFT)
+        );
+        assert_eq!(
+            deco.hit_test(frame, Point::from((100.0, 100.0)), true),
+            FrameHit::Content
+        );
+        // Client-side decorations never hit compositor decorations.
+        assert_eq!(
+            deco.hit_test(frame, Point::from((80.0, 12.0)), false),
+            FrameHit::Content
+        );
+    }
+
+    #[test]
+    fn titlebar_rendering_uses_theme_colors_and_rounded_corners() {
+        let theme = Theme::default();
+        let deco = Decorations::new(theme.clone());
+        let width = 360;
+        let height = deco.titlebar_height();
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        deco.render_titlebar("FoxyCat", width, true, None, &mut pixels);
+        let at = |x: i32, y: i32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Top-left corner is rounded (transparent), inner titlebar uses surface.
+        assert_eq!(at(0, 0)[3], 0, "rounded corner is clipped");
+        let bg = at(80, height - 10);
+        assert_eq!(bg[3], 255);
+        let c = theme.colors.surface;
+        assert_eq!(&bg[..3], &[c.r, c.g, c.b], "titlebar uses surface token");
+        // Active accent line uses primary; inactive uses border.
+        let accent = at(80, 1);
+        let primary = theme.colors.primary;
+        assert_eq!(&accent[..3], &[primary.r, primary.g, primary.b]);
+        // Bottom separator uses border.
+        let sep = at(80, height - 1);
+        let border = theme.colors.border;
+        assert_eq!(&sep[..3], &[border.r, border.g, border.b]);
+        // Hovered close button background uses error token (at button corner interior).
+        let (_, close_rect) = deco.button_rects(width)[2];
+        let mut hovered = vec![0u8; (width * height * 4) as usize];
+        deco.render_titlebar(
+            "FoxyCat",
+            width,
+            true,
+            Some(DecorationButton::Close),
+            &mut hovered,
+        );
+        let index = (((close_rect.loc.y + 2) * width + close_rect.loc.x + 2) * 4) as usize;
+        let error = theme.colors.error;
+        assert_eq!(
+            &hovered[index..index + 3],
+            &[error.r, error.g, error.b],
+            "hovered close button uses error token"
+        );
+        // Inactive titlebar is darker than active (uses background token mix).
+        let mut inactive = vec![0u8; (width * height * 4) as usize];
+        deco.render_titlebar("FoxyCat", width, false, None, &mut inactive);
+        let index = (((height - 10) * width + 80) * 4) as usize;
+        assert!(inactive[index..index + 3] < pixels[index..index + 3]);
+    }
+
+    #[test]
+    fn titlebar_renders_title_text_and_changeable_theme() {
+        let theme = Theme::default();
+        let deco = Decorations::new(theme.clone());
+        let width = 360;
+        let height = deco.titlebar_height();
+        let mut with_title = vec![0u8; (width * height * 4) as usize];
+        let mut without_title = vec![0u8; (width * height * 4) as usize];
+        deco.render_titlebar("FoxyCat Window Title", width, true, None, &mut with_title);
+        deco.render_titlebar("", width, true, None, &mut without_title);
+        if deco.has_font() {
+            assert_ne!(
+                with_title, without_title,
+                "title text changes rendered titlebar pixels"
+            );
+        }
+
+        // Changing theme tokens changes rendered pixels without code changes.
+        let mut custom_theme = theme.clone();
+        custom_theme.colors.surface = Color::opaque(0x22, 0x33, 0x44);
+        custom_theme.colors.primary = Color::opaque(0xAA, 0xBB, 0xCC);
+        let custom = Decorations::new(custom_theme);
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        custom.render_titlebar("", width, true, None, &mut pixels);
+        let bg_index = (((height - 10) * width + 80) * 4) as usize;
+        assert_eq!(&pixels[bg_index..bg_index + 3], &[0x22, 0x33, 0x44]);
+        let accent_index = ((width + 80) * 4) as usize;
+        assert_eq!(&pixels[accent_index..accent_index + 3], &[0xAA, 0xBB, 0xCC]);
+    }
+}

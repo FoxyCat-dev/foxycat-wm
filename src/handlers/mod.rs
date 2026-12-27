@@ -95,6 +95,7 @@ smithay::delegate_seat!(FoxycatWm);
 smithay::delegate_data_device!(FoxycatWm);
 smithay::delegate_shm!(FoxycatWm);
 smithay::delegate_xdg_shell!(FoxycatWm);
+smithay::delegate_xdg_decoration!(FoxycatWm);
 smithay::delegate_layer_shell!(FoxycatWm);
 smithay::delegate_pointer_constraints!(FoxycatWm);
 smithay::delegate_viewporter!(FoxycatWm);
