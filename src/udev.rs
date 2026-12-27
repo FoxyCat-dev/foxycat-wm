@@ -9,6 +9,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    marker::PhantomData,
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -31,12 +32,13 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            Bind, ImportAll, ImportDma, ImportDmaWl, ImportMem, ImportMemWl, Renderer, Texture,
+            Bind, ExportMem, ImportAll, ImportDma, ImportDmaWl, ImportMem, ImportMemWl, Offscreen,
+            Renderer, Texture,
             element::{
                 Element, Id, Kind, RenderElement, UnderlyingStorage,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             },
-            gles::GlesRenderer,
+            gles::{GlesRenderer, GlesTexture},
             pixman::PixmanRenderer,
             utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
@@ -59,7 +61,7 @@ use smithay::{
         drm::control::{ModeTypeFlags, connector, crtc},
         input::{DeviceCapability, Libinput},
         rustix::fs::OFlags,
-        wayland_server::backend::GlobalId,
+        wayland_server::{backend::GlobalId, protocol::wl_buffer},
     },
     utils::{Buffer as BufferCoords, DeviceFd, Physical, Point, Rectangle, Scale, Size, Transform},
 };
@@ -71,6 +73,7 @@ use crate::{
         ConnectorDescriptor, ModeDescriptor, ResolvedOutput, resolve_outputs,
         transform_for_rotation,
     },
+    screencopy::{ScreencopyBackend, ScreencopyRequest, capture_output_to_shm},
     window::WmRenderElement,
 };
 
@@ -201,6 +204,54 @@ where
             Self::Space(element) => element.underlying_storage(renderer),
             Self::Cursor(element) => element.underlying_storage(renderer),
         }
+    }
+}
+
+struct UdevScreencopyBackend<R, T>
+where
+    T: 'static,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + ImportMemWl
+        + ImportDmaWl
+        + ExportMem
+        + Offscreen<T>
+        + Bind<T>
+        + 'static,
+    R::TextureId: Clone + Texture + Send + 'static,
+    R::Error: std::error::Error + Send + Sync + 'static,
+{
+    state: Rc<RefCell<UdevState<R>>>,
+    _marker: PhantomData<T>,
+}
+
+impl<R, T> ScreencopyBackend for UdevScreencopyBackend<R, T>
+where
+    T: 'static,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + ImportMemWl
+        + ImportDmaWl
+        + ExportMem
+        + Offscreen<T>
+        + Bind<T>
+        + 'static,
+    R::TextureId: Clone + Texture + Send + 'static,
+    R::Error: std::error::Error + Send + Sync + 'static,
+{
+    fn capture_shm(
+        &mut self,
+        wm: &mut FoxycatWm,
+        request: &ScreencopyRequest,
+        buffer: &wl_buffer::WlBuffer,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| "udev renderer is busy".to_owned())?;
+        capture_output_to_shm(wm, &mut state.renderer, request, buffer)
     }
 }
 
@@ -359,7 +410,7 @@ pub fn init_udev(
     match selected {
         SelectedRenderer::Gl(renderer) => {
             tracing::info!(renderer = "gl", "selected GL/EGL hardware renderer");
-            init_udev_with_renderer(
+            init_udev_with_renderer::<GlesRenderer, GlesTexture>(
                 event_loop,
                 wm,
                 session,
@@ -375,7 +426,10 @@ pub fn init_udev(
         }
         SelectedRenderer::Pixman(renderer) => {
             tracing::info!(renderer = "pixman", "selected pixman software renderer");
-            init_udev_with_renderer(
+            init_udev_with_renderer::<
+                PixmanRenderer,
+                smithay::reexports::pixman::Image<'static, 'static>,
+            >(
                 event_loop,
                 wm,
                 session,
@@ -433,7 +487,7 @@ fn create_gles_renderer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn init_udev_with_renderer<R>(
+fn init_udev_with_renderer<R, T>(
     event_loop: &mut EventLoop<'static, FoxycatWm>,
     wm: &mut FoxycatWm,
     session: LibSeatSession,
@@ -447,6 +501,7 @@ fn init_udev_with_renderer<R>(
     renderer: R,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
+    T: 'static,
     R: Renderer
         + ImportAll
         + ImportMem
@@ -454,6 +509,9 @@ where
         + ImportDma
         + ImportDmaWl
         + Bind<Dmabuf>
+        + ExportMem
+        + Offscreen<T>
+        + Bind<T>
         + 'static,
     R::TextureId: Clone + Texture + Send + 'static,
     R::Error: std::error::Error + Send + Sync + 'static,
@@ -501,6 +559,10 @@ where
         })
     });
 
+    wm.screencopy_backend = Some(Rc::new(RefCell::new(UdevScreencopyBackend::<R, T> {
+        state: state.clone(),
+        _marker: PhantomData,
+    })));
     wm.backend_runtime = Some(Box::new(state.clone()));
     state.borrow_mut().reconcile_outputs(wm);
 
