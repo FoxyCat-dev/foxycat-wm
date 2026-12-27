@@ -677,7 +677,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("xdg/foxycat/wm.toml"),
-            "[input.keyboard]\nlayout = \"jp\"\nvariant = \"kana\"\n[keybindings]\nspawn_terminal = \"Super+Shift+T\"\nmystery_action = \"Super+M\"\n[outputs.\"DP-1\"]\nscale = 2.0\n",
+            "renderer = \"pixman\"\n[input.keyboard]\nlayout = \"jp\"\nvariant = \"kana\"\n[keybindings]\nspawn_terminal = \"Super+Shift+T\"\nmystery_action = \"Super+M\"\n[outputs.\"DP-1\"]\nenabled = true\nmode = \"1920x1080@60\"\nposition = \"1280,0\"\nscale = 2.0\nrotation = \"left\"\nprimary = true\n",
         )
         .unwrap();
         let options = LoadOptions::new(Component::Wm)
@@ -685,6 +685,7 @@ mod tests {
             .with_user_config_dir(root.join("xdg/foxycat"));
         let loaded = load::<WmConfig>(&options);
         assert!(!loaded.used_defaults);
+        assert_eq!(loaded.config.renderer, RendererChoice::Pixman);
         assert_eq!(loaded.config.input.keyboard.layout.as_deref(), Some("jp"));
         assert_eq!(
             loaded.config.input.keyboard.variant.as_deref(),
@@ -698,7 +699,13 @@ mod tests {
                 .map(String::as_str),
             Some("Super+Shift+T")
         );
-        assert_eq!(loaded.config.outputs["DP-1"].scale, Some(2.0));
+        let output = &loaded.config.outputs["DP-1"];
+        assert_eq!(output.enabled, Some(true));
+        assert_eq!(output.mode.as_deref(), Some("1920x1080@60"));
+        assert_eq!(output.position.as_deref(), Some("1280,0"));
+        assert_eq!(output.scale, Some(2.0));
+        assert_eq!(output.rotation, Some(RotationChoice::Left));
+        assert_eq!(output.primary, Some(true));
         assert_eq!(loaded.warnings().count(), 1);
         let warning = loaded.warnings().next().unwrap();
         assert_eq!(

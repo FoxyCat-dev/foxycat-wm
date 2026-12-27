@@ -6,7 +6,9 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc_bridge;
+mod output_config;
 mod state;
+mod udev;
 mod window;
 mod winit;
 mod workspaces;
@@ -21,8 +23,8 @@ pub use state::FoxycatWm;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_logging();
 
-    let command = match parse_args(std::env::args_os().skip(1)) {
-        Ok(Args::Run(command)) => command,
+    let options = match parse_args(std::env::args_os().skip(1)) {
+        Ok(Args::Run(options)) => options,
         Ok(Args::Help) => {
             print_help();
             return Ok(());
@@ -37,22 +39,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    let backend = options.backend.resolve();
 
-    let mut event_loop: EventLoop<FoxycatWm> = EventLoop::try_new()?;
+    let mut event_loop: EventLoop<'static, FoxycatWm> = EventLoop::try_new()?;
     let display: Display<FoxycatWm> = Display::new()?;
     let mut state = FoxycatWm::new(&mut event_loop, display);
 
-    // Nested/winit backend (development and integration testing milestone).
-    crate::winit::init_winit(&mut event_loop, &mut state)?;
+    match backend {
+        BackendKind::Udev => {
+            crate::udev::init_udev(&mut event_loop, &mut state)?;
+        }
+        BackendKind::Winit => {
+            if matches!(state.config.renderer, crate::config::RendererChoice::Pixman) {
+                tracing::warn!(
+                    "pixman renderer is not supported by the nested winit backend; using GL"
+                );
+            }
+            crate::winit::init_winit(&mut event_loop, &mut state)?;
+        }
+    }
 
     // Point child clients at this compositor.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
     eprintln!(
-        "foxycat-wm: nested compositor listening on WAYLAND_DISPLAY={}",
-        state.socket_name.to_string_lossy()
+        "foxycat-wm: compositor listening on WAYLAND_DISPLAY={} (backend={})",
+        state.socket_name.to_string_lossy(),
+        match backend {
+            BackendKind::Udev => "udev",
+            BackendKind::Winit => "winit",
+        }
     );
 
-    if let Some((program, args)) = command {
+    if let Some((program, args)) = options.command {
         let mut child = Command::new(&program);
         child.args(&args);
         match child.spawn() {
@@ -61,43 +79,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    event_loop.run(None, &mut state, move |_| {
-        // FoxycatWm is running.
+    event_loop.run(None, &mut state, |state| {
+        state.space.refresh();
+        state.popups.cleanup();
+        let _ = state.display_handle.flush_clients();
     })?;
 
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendChoice {
+    Auto,
+    Udev,
+    Winit,
+}
+
+impl BackendChoice {
+    fn resolve(self) -> BackendKind {
+        match self {
+            BackendChoice::Udev => BackendKind::Udev,
+            BackendChoice::Winit => BackendKind::Winit,
+            BackendChoice::Auto => {
+                // Nested winit is used automatically when a host display is
+                // available (development inside another Wayland/X11 session);
+                // production sessions use the hardware udev backend.
+                if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    || std::env::var_os("DISPLAY").is_some()
+                {
+                    BackendKind::Winit
+                } else {
+                    BackendKind::Udev
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    Udev,
+    Winit,
+}
+
+struct RunOptions {
+    backend: BackendChoice,
+    command: Option<(OsString, Vec<OsString>)>,
+}
+
 enum Args {
-    Run(Option<(OsString, Vec<OsString>)>),
+    Run(RunOptions),
     Help,
     Version,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     let mut args = args.into_iter();
-    let Some(arg) = args.next() else {
-        return Ok(Args::Run(None));
-    };
-    match arg.to_string_lossy().as_ref() {
-        "-h" | "--help" => Ok(Args::Help),
-        "-V" | "--version" => Ok(Args::Version),
-        "-c" | "--command" => {
-            let program = args
-                .next()
-                .ok_or_else(|| "-c/--command requires a program".to_owned())?;
-            let rest: Vec<OsString> = args.collect();
-            Ok(Args::Run(Some((program, rest))))
+    let mut backend = BackendChoice::Auto;
+    let mut command = None;
+    while let Some(arg) = args.next() {
+        match arg.to_string_lossy().as_ref() {
+            "-h" | "--help" => return Ok(Args::Help),
+            "-V" | "--version" => return Ok(Args::Version),
+            "--backend" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--backend requires a value (auto, udev, winit)".to_owned())?;
+                backend = match value.to_string_lossy().as_ref() {
+                    "auto" => BackendChoice::Auto,
+                    "udev" => BackendChoice::Udev,
+                    "winit" | "nested" => BackendChoice::Winit,
+                    other => {
+                        return Err(format!(
+                            "unknown backend \"{other}\" (expected auto, udev, or winit)"
+                        ));
+                    }
+                };
+            }
+            "--udev" => backend = BackendChoice::Udev,
+            "--winit" | "--nested" => backend = BackendChoice::Winit,
+            "-c" | "--command" => {
+                let program = args
+                    .next()
+                    .ok_or_else(|| "-c/--command requires a program".to_owned())?;
+                let rest: Vec<OsString> = args.collect();
+                command = Some((program, rest));
+                break;
+            }
+            other => return Err(format!("unknown argument: {other}")),
         }
-        other => Err(format!("unknown argument: {other}")),
     }
+    Ok(Args::Run(RunOptions { backend, command }))
 }
 
 fn print_help() {
     println!(
-        "Usage: foxycat-wm [-c|--command PROGRAM [ARGS...]]\n\n\
-         Runs the FoxyCat compositor with the nested winit backend and optionally spawns a client.\n\
-         \nOptions:\n  -c, --command PROGRAM [ARGS...]  Spawn a Wayland client inside the compositor\n  -h, --help                       Show this help\n  -V, --version                    Show version"
+        "Usage: foxycat-wm [OPTIONS] [-c|--command PROGRAM [ARGS...]]\n\n\
+         Runs the FoxyCat Wayland compositor and window manager.\n\
+         \nOptions:\n  \
+         --backend <auto|udev|winit>  Backend selection (default: auto; nested winit if\n  \
+                                      WAYLAND_DISPLAY or DISPLAY is set, otherwise udev)\n  \
+         --udev                       Use the hardware udev/DRM/libseat backend\n  \
+         --winit, --nested            Use the nested winit backend (development)\n  \
+         -c, --command PROGRAM [ARGS...]  Spawn a Wayland client inside the compositor\n  \
+         -h, --help                   Show this help\n  \
+         -V, --version                Show version"
     );
 }
 
@@ -126,17 +212,42 @@ mod tests {
     #[test]
     fn parses_command_with_arguments() {
         match parse_args(args(&["-c", "program", "arg1", "arg2"])) {
-            Ok(Args::Run(Some((program, rest)))) => {
+            Ok(Args::Run(options)) => {
+                let (program, rest) = options.command.expect("expected command");
                 assert_eq!(program, OsString::from("program"));
                 assert_eq!(rest, vec![OsString::from("arg1"), OsString::from("arg2")]);
             }
             _ => panic!("expected command"),
         }
         match parse_args(args(&[])) {
-            Ok(Args::Run(None)) => {}
+            Ok(Args::Run(options)) => {
+                assert_eq!(options.backend, BackendChoice::Auto);
+                assert!(options.command.is_none());
+            }
             _ => panic!("expected empty run"),
         }
         assert!(parse_args(args(&["--command"])).is_err());
         assert!(parse_args(args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_backend_selection_flags() {
+        match parse_args(args(&["--backend", "udev", "--command", "client"])) {
+            Ok(Args::Run(options)) => {
+                assert_eq!(options.backend, BackendChoice::Udev);
+                assert_eq!(options.command.unwrap().0, OsString::from("client"));
+            }
+            _ => panic!("expected udev run"),
+        }
+        match parse_args(args(&["--backend", "winit"])) {
+            Ok(Args::Run(options)) => assert_eq!(options.backend, BackendChoice::Winit),
+            _ => panic!("expected winit run"),
+        }
+        match parse_args(args(&["--nested"])) {
+            Ok(Args::Run(options)) => assert_eq!(options.backend, BackendChoice::Winit),
+            _ => panic!("expected nested run"),
+        }
+        assert!(parse_args(args(&["--backend"])).is_err());
+        assert!(parse_args(args(&["--backend", "headless"])).is_err());
     }
 }

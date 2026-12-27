@@ -1,7 +1,7 @@
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
         keyboard::{FilterResult, xkb},
@@ -50,7 +50,34 @@ impl FoxycatWm {
                     },
                 );
             }
-            InputEvent::PointerMotion { .. } => {}
+            InputEvent::PointerMotion { event, .. } => {
+                let pointer = self.seat.get_pointer().unwrap();
+                let current = pointer.current_location();
+                let mut pos = current + event.delta();
+                if let Some(bounds) = self.output_bounds() {
+                    let min_x = f64::from(bounds.loc.x);
+                    let min_y = f64::from(bounds.loc.y);
+                    let max_x = f64::from(bounds.loc.x + bounds.size.w - 1);
+                    let max_y = f64::from(bounds.loc.y + bounds.size.h - 1);
+                    pos.x = pos.x.clamp(min_x, max_x.max(min_x));
+                    pos.y = pos.y.clamp(min_y, max_y.max(min_y));
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                let under = self.surface_under(pos);
+                pointer.motion(
+                    self,
+                    under,
+                    &MotionEvent {
+                        location: pos,
+                        serial,
+                        time: event.time() as u32,
+                    },
+                );
+                pointer.frame(self);
+                if !pointer.is_grabbed() {
+                    self.update_decoration_hover(pos);
+                }
+            }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let output = self.space.outputs().next().unwrap();
 
