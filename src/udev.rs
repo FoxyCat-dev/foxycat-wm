@@ -34,10 +34,7 @@ use smithay::{
         renderer::{
             Bind, ExportMem, ImportAll, ImportDma, ImportDmaWl, ImportMem, ImportMemWl, Offscreen,
             Renderer, Texture,
-            element::{
-                Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            },
+            element::{Kind, memory::MemoryRenderBufferRenderElement},
             gles::{GlesRenderer, GlesTexture},
             pixman::PixmanRenderer,
         },
@@ -59,12 +56,13 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::{backend::GlobalId, protocol::wl_buffer},
     },
-    utils::{DeviceFd, Physical, Point, Scale, Size, Transform},
+    utils::{DeviceFd, Physical, Point, Scale},
 };
 
 use crate::{
     FoxycatWm,
     config::RendererChoice,
+    cursor::{CursorImages, CursorShape},
     output_config::{
         ConnectorDescriptor, ModeDescriptor, ResolvedOutput, resolve_outputs,
         transform_for_rotation,
@@ -151,7 +149,7 @@ struct UdevState<R> {
     scanner: smithay_drm_extras::drm_scanner::DrmScanner,
     surfaces: HashMap<connector::Handle, SurfaceData>,
     next_output_id: u64,
-    cursor_buffer: MemoryRenderBuffer,
+    cursor_images: CursorImages,
     keyboards: Vec<smithay::reexports::input::Device>,
     loop_handle: LoopHandle<'static, FoxycatWm>,
     warned_outputs: HashSet<String>,
@@ -181,58 +179,6 @@ fn frame_duration(output: &Output) -> Duration {
         .filter(|refresh| *refresh > 0)
         .unwrap_or(60_000);
     Duration::from_secs_f64(1_000.0 / f64::from(refresh))
-}
-
-fn create_cursor_buffer() -> MemoryRenderBuffer {
-    // Simple white arrow with dark outline (straight-alpha RGBA, 12x18).
-    const ARROW: [&str; 18] = [
-        "X...........",
-        "XX..........",
-        "X.X.........",
-        "X..X........",
-        "X...X.......",
-        "X....X......",
-        "X.....X.....",
-        "X......X....",
-        "X.......X...",
-        "X........X..",
-        "X.....XXXXX.",
-        "X..X..X.....",
-        "X.X.X..X....",
-        "XX..X..X....",
-        "X....X..X...",
-        ".....X..X...",
-        "......XX....",
-        "............",
-    ];
-    let width = 12i32;
-    let height = 18i32;
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let pixel = |x: i32, y: i32| -> bool {
-        x >= 0
-            && y >= 0
-            && (x as usize) < 12
-            && (y as usize) < 18
-            && ARROW[y as usize].as_bytes()[x as usize] == b'X'
-    };
-    for y in 0..height {
-        for x in 0..width {
-            let index = ((y * width + x) * 4) as usize;
-            if pixel(x, y) {
-                pixels[index..index + 4].copy_from_slice(&[255, 255, 255, 255]);
-            } else if pixel(x - 1, y) || pixel(x + 1, y) || pixel(x, y - 1) || pixel(x, y + 1) {
-                pixels[index..index + 4].copy_from_slice(&[12, 14, 18, 255]);
-            }
-        }
-    }
-    MemoryRenderBuffer::from_slice(
-        &pixels,
-        Fourcc::Abgr8888,
-        Size::from((width, height)),
-        1,
-        Transform::Normal,
-        None,
-    )
 }
 
 /// Initializes the production udev/DRM/libseat backend and registers all
@@ -424,7 +370,7 @@ where
             scanner: smithay_drm_extras::drm_scanner::DrmScanner::new(),
             surfaces: HashMap::new(),
             next_output_id: 1,
-            cursor_buffer: create_cursor_buffer(),
+            cursor_images: CursorImages::new(),
             keyboards: Vec::new(),
             loop_handle: loop_handle.clone(),
             warned_outputs: HashSet::new(),
@@ -899,11 +845,14 @@ where
     R::TextureId: Clone + Texture + Send + 'static,
     R::Error: std::error::Error + Send + Sync + 'static,
 {
+    wm.refresh_pointer_cursor();
+    let cursor_shape = CursorShape::from_icon(wm.cursor_icon());
+    let cursor_visible = wm.cursor_visible();
     let outcome = 'render: {
         let UdevState {
             renderer,
             surfaces,
-            cursor_buffer,
+            cursor_images,
             ..
         } = state;
         let Some(surface) = surfaces.values_mut().find(|surface| surface.crtc == crtc) else {
@@ -941,9 +890,14 @@ where
                 }
             }
         };
-        if output_geometry.to_f64().contains(pointer_location) {
+        if cursor_visible && output_geometry.to_f64().contains(pointer_location) {
+            let cursor_bitmap = cursor_images.get(cursor_shape);
+            let offset = Point::from((
+                cursor_bitmap.hotspot.x as f64,
+                cursor_bitmap.hotspot.y as f64,
+            ));
             let cursor_physical: Point<f64, Physical> =
-                (pointer_location - output_geometry.loc.to_f64()).to_physical(scale);
+                (pointer_location - output_geometry.loc.to_f64() - offset).to_physical(scale);
             let cursor_location: Point<i32, Physical> = (
                 cursor_physical.x.round() as i32,
                 cursor_physical.y.round() as i32,
@@ -952,7 +906,7 @@ where
             if let Ok(cursor) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 cursor_location.to_f64(),
-                cursor_buffer,
+                &cursor_bitmap.buffer,
                 Some(1.0),
                 None,
                 None,

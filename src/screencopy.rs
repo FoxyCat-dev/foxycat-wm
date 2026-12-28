@@ -20,8 +20,7 @@ use smithay::{
             damage::OutputDamageTracker,
             element::{
                 Element, Id, Kind, RenderElement, UnderlyingStorage,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-                surface::WaylandSurfaceRenderElement,
+                memory::MemoryRenderBufferRenderElement, surface::WaylandSurfaceRenderElement,
             },
             utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
@@ -317,7 +316,7 @@ where
                 cursor_physical.x.round() as i32,
                 cursor_physical.y.round() as i32,
             ));
-            let cursor = create_cursor_buffer();
+            let cursor = crate::cursor::default_arrow_bitmap();
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 cursor_location.to_f64(),
@@ -334,58 +333,6 @@ where
         }
     }
     Ok(elements)
-}
-
-fn create_cursor_buffer() -> MemoryRenderBuffer {
-    // Simple white arrow with dark outline (straight-alpha RGBA, 12x18).
-    const ARROW: [&str; 18] = [
-        "X...........",
-        "XX..........",
-        "X.X.........",
-        "X..X........",
-        "X...X.......",
-        "X....X......",
-        "X.....X.....",
-        "X......X....",
-        "X.......X...",
-        "X........X..",
-        "X.....XXXXX.",
-        "X..X..X.....",
-        "X.X.X..X....",
-        "XX..X..X....",
-        "X....X..X...",
-        ".....X..X...",
-        "......XX....",
-        "............",
-    ];
-    let width = 12i32;
-    let height = 18i32;
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let pixel = |x: i32, y: i32| -> bool {
-        x >= 0
-            && y >= 0
-            && (x as usize) < 12
-            && (y as usize) < 18
-            && ARROW[y as usize].as_bytes()[x as usize] == b'X'
-    };
-    for y in 0..height {
-        for x in 0..width {
-            let index = ((y * width + x) * 4) as usize;
-            if pixel(x, y) {
-                pixels[index..index + 4].copy_from_slice(&[255, 255, 255, 255]);
-            } else if pixel(x - 1, y) || pixel(x + 1, y) || pixel(x, y - 1) || pixel(x, y + 1) {
-                pixels[index..index + 4].copy_from_slice(&[12, 14, 18, 255]);
-            }
-        }
-    }
-    MemoryRenderBuffer::from_slice(
-        &pixels,
-        Fourcc::Abgr8888,
-        Size::from((width, height)),
-        1,
-        Transform::Normal,
-        None,
-    )
 }
 
 /// Copies captured pixels (in the output framebuffer's full physical layout)

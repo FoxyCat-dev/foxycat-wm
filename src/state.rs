@@ -12,7 +12,7 @@ use foxycat_ipc::{
 };
 use smithay::{
     desktop::{LayerSurface, PopupManager, Space, Window, layer_map_for_output},
-    input::{Seat, SeatState, keyboard::XkbConfig},
+    input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorIcon},
     output::Output,
     reexports::{
         calloop::{
@@ -36,6 +36,7 @@ use smithay::{
     utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorState, with_states},
+        cursor_shape::CursorShapeManagerState,
         idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
@@ -64,6 +65,7 @@ use smithay::{
 };
 
 use crate::config::{CompiledKeybinding, KeyAction, Modifiers, WmConfig};
+use crate::cursor;
 use crate::decorations::{DecorationButton, Decorations, FrameHit};
 use crate::focus::FocusTarget;
 use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
@@ -115,6 +117,11 @@ pub struct FoxycatWm {
     next_toplevel_id: u64,
     decorations: Arc<Decorations>,
     last_titlebar_click: Option<(u64, u32, Point<f64, Logical>)>,
+    pub(crate) client_cursor_icon: CursorIcon,
+    pub(crate) client_cursor_visible: bool,
+    pub(crate) cursor_icon: CursorIcon,
+    pub(crate) cursor_visible: bool,
+    pub(crate) grab_cursor: Option<CursorIcon>,
     pub(crate) override_windows: HashMap<u32, ManagedWindow>,
 
     // XWayland state
@@ -154,6 +161,7 @@ pub struct FoxycatWm {
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
     pub xdg_activation_state: XdgActivationState,
+    pub cursor_shape_state: CursorShapeManagerState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     pub viewporter_state: ViewporterState,
@@ -195,6 +203,7 @@ impl FoxycatWm {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
+        let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
@@ -281,6 +290,11 @@ impl FoxycatWm {
             next_toplevel_id: 1,
             decorations,
             last_titlebar_click: None,
+            client_cursor_icon: CursorIcon::Default,
+            client_cursor_visible: true,
+            cursor_icon: CursorIcon::Default,
+            cursor_visible: true,
+            grab_cursor: None,
             override_windows: HashMap::new(),
             xwm: None,
             xdisplay: None,
@@ -299,6 +313,7 @@ impl FoxycatWm {
             xdg_shell_state,
             xdg_decoration_state,
             xdg_activation_state,
+            cursor_shape_state,
             layer_shell_state,
             shm_state,
             viewporter_state,
@@ -409,6 +424,47 @@ impl FoxycatWm {
         window
             .surface_under_content(local)
             .map(|(surface, point)| (FocusTarget::WlSurface(surface), (point + origin).to_f64()))
+    }
+
+    pub(crate) fn cursor_icon(&self) -> CursorIcon {
+        self.cursor_icon
+    }
+
+    pub(crate) fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    /// Recomputes the effective pointer cursor from compositor grabs,
+    /// server-side decoration hit tests, and the focused client's requested
+    /// cursor shape.
+    pub(crate) fn refresh_pointer_cursor(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let position = pointer.current_location();
+        let grabbed = pointer.is_grabbed();
+        if !grabbed {
+            self.grab_cursor = None;
+        }
+        let (icon, visible) = if self.session_locked() {
+            (CursorIcon::Default, true)
+        } else if let Some(icon) = self.grab_cursor {
+            (icon, true)
+        } else if self.top_layer_target_at(position).is_some() {
+            (self.client_cursor_icon, self.client_cursor_visible)
+        } else if let Some((_window, _origin, hit)) = self.decoration_target_at(position) {
+            match hit {
+                FrameHit::Resize(edges) => (cursor::resize_cursor(edges), true),
+                FrameHit::Button(_) | FrameHit::Titlebar => (CursorIcon::Default, true),
+                FrameHit::Content => (self.client_cursor_icon, self.client_cursor_visible),
+            }
+        } else if self.bottom_layer_target_at(position).is_some() {
+            (self.client_cursor_icon, self.client_cursor_visible)
+        } else {
+            (CursorIcon::Default, true)
+        };
+        self.cursor_icon = icon;
+        self.cursor_visible = visible;
     }
 
     /// Updates hovered decoration buttons for pointer motion.
@@ -1602,6 +1658,10 @@ impl FoxycatWm {
             }
             FrameHit::Resize(edges) => {
                 self.last_titlebar_click = None;
+                let cursor_icon = cursor::resize_cursor(edges);
+                self.grab_cursor = Some(cursor_icon);
+                self.cursor_icon = cursor_icon;
+                self.cursor_visible = true;
                 let start_data = smithay::input::pointer::GrabStartData {
                     focus: None,
                     button,
@@ -1652,6 +1712,9 @@ impl FoxycatWm {
                 if let Some(id) = window_id {
                     self.last_titlebar_click = Some((id, time, position));
                 }
+                self.grab_cursor = Some(CursorIcon::Grabbing);
+                self.cursor_icon = CursorIcon::Grabbing;
+                self.cursor_visible = true;
                 let start_data = smithay::input::pointer::GrabStartData {
                     focus: None,
                     button,

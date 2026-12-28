@@ -104,6 +104,7 @@ impl FoxycatWm {
             },
         );
         pointer.frame(self);
+        self.refresh_pointer_cursor();
     }
 
     fn focus_lock_surface(&mut self, surface: &LockSurface) {
