@@ -83,14 +83,14 @@ impl FoxycatWm {
                                         "XWayland ready (DISPLAY=:{})",
                                         display_number
                                     );
-                                    data.spawn_pending_command();
+                                    data.on_session_ready();
                                 }
                                 Err(error) => {
                                     tracing::warn!(
                                         ?error,
                                         "failed to attach X11 window manager; X11 support disabled"
                                     );
-                                    data.spawn_pending_command();
+                                    data.on_session_ready();
                                 }
                             }
                         }
@@ -98,7 +98,7 @@ impl FoxycatWm {
                             tracing::warn!(
                                 "XWayland failed to start; continuing without X11 support"
                             );
-                            data.spawn_pending_command();
+                            data.on_session_ready();
                         }
                     },
                 );
@@ -118,15 +118,11 @@ impl FoxycatWm {
         };
         let mut child = ProcessCommand::new(&program);
         child.args(&args);
-        unsafe {
-            std::os::unix::process::CommandExt::pre_exec(
-                &mut child,
-                crate::unblock_sighup_in_child,
-            );
-        }
+        crate::lifecycle::configure_child_command(&mut child);
         match child.spawn() {
             Ok(child) => {
                 eprintln!("foxycat-wm: spawned {:?} (pid {})", program, child.id());
+                self.lifecycle.aux_children.push(child);
             }
             Err(error) => {
                 eprintln!("foxycat-wm: failed to spawn {program:?}: {error}");

@@ -8,6 +8,7 @@ mod handlers;
 mod input;
 mod ipc_bridge;
 mod layer_focus;
+mod lifecycle;
 mod output_config;
 mod screencopy;
 mod session_lock;
@@ -50,11 +51,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let backend = options.backend.resolve();
+    let greeter_mode = options.greeter;
 
     let mut event_loop: EventLoop<'static, FoxycatWm> = EventLoop::try_new()?;
-    install_reload_signal(&event_loop)?;
+    install_signal_handlers(&event_loop)?;
     let display: Display<FoxycatWm> = Display::new()?;
     let mut state = FoxycatWm::new(&mut event_loop, display);
+    state.lifecycle.greeter_mode = greeter_mode;
 
     match backend {
         BackendKind::Udev => {
@@ -78,25 +81,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::remove_var("DISPLAY");
     }
     eprintln!(
-        "foxycat-wm: compositor listening on WAYLAND_DISPLAY={} (backend={})",
+        "foxycat-wm: compositor listening on WAYLAND_DISPLAY={} (backend={}, mode={})",
         state.socket_name.to_string_lossy(),
         match backend {
             BackendKind::Udev => "udev",
             BackendKind::Winit => "winit",
-        }
+        },
+        if greeter_mode { "greeter" } else { "normal" }
     );
 
-    state.pending_command = options.command;
-    if !state.start_xwayland() {
-        state.spawn_pending_command();
+    if greeter_mode {
+        if let Err(error) = state.spawn_greeter() {
+            tracing::error!(%error, "failed to launch greeter process");
+            return Err(error.into());
+        }
+    } else {
+        state.pending_command = options.command;
+        if !state.start_xwayland() {
+            state.on_session_ready();
+        }
     }
 
-    event_loop.run(None, &mut state, |state| {
+    let loop_result = event_loop.run(None, &mut state, |state| {
         state.space.refresh();
         state.popups.cleanup();
         let _ = state.display_handle.flush_clients();
-    })?;
-
+    });
+    if !state.lifecycle.shutting_down {
+        state.shutdown();
+    }
+    let exit_code = state.lifecycle.exit_code.take();
+    drop(state);
+    drop(event_loop);
+    loop_result?;
+    if let Some(code) = exit_code
+        && code != 0
+    {
+        std::process::exit(code);
+    }
     Ok(())
 }
 
@@ -137,6 +159,7 @@ enum BackendKind {
 struct RunOptions {
     backend: BackendChoice,
     command: Option<(OsString, Vec<OsString>)>,
+    greeter: bool,
 }
 
 enum Args {
@@ -149,6 +172,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
     let mut args = args.into_iter();
     let mut backend = BackendChoice::Auto;
     let mut command = None;
+    let mut greeter = false;
     while let Some(arg) = args.next() {
         match arg.to_string_lossy().as_ref() {
             "-h" | "--help" => return Ok(Args::Help),
@@ -170,6 +194,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
             }
             "--udev" => backend = BackendChoice::Udev,
             "--winit" | "--nested" => backend = BackendChoice::Winit,
+            "--greeter" => greeter = true,
             "-c" | "--command" => {
                 let program = args
                     .next()
@@ -181,18 +206,27 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(Args::Run(RunOptions { backend, command }))
+    if greeter && command.is_some() {
+        return Err("--greeter cannot be combined with -c/--command".to_owned());
+    }
+    Ok(Args::Run(RunOptions {
+        backend,
+        command,
+        greeter,
+    }))
 }
 
 fn print_help() {
     println!(
-        "Usage: foxycat-wm [OPTIONS] [-c|--command PROGRAM [ARGS...]]\n\n\
+        "Usage: foxycat-wm [OPTIONS]\n\n\
          Runs the FoxyCat Wayland compositor and window manager.\n\
          \nOptions:\n  \
          --backend <auto|udev|winit>  Backend selection (default: auto; nested winit if\n  \
                                       WAYLAND_DISPLAY or DISPLAY is set, otherwise udev)\n  \
          --udev                       Use the hardware udev/DRM/libseat backend\n  \
          --winit, --nested            Use the nested winit backend (development)\n  \
+         --greeter                    Run the minimal greeter compositor (launches\n  \
+                                      foxycat-dm greeter, no XWayland/shell)\n  \
          -c, --command PROGRAM [ARGS...]  Spawn a Wayland client inside the compositor\n  \
          -h, --help                   Show this help\n  \
          -V, --version                Show version"
@@ -207,14 +241,18 @@ fn init_logging() {
     }
 }
 
-/// Clears the blocked SIGHUP mask inherited from the compositor's signalfd
-/// source before `exec` so spawned clients keep default hangup behaviour.
-/// Only async-signal-safe libc calls are used (required by `pre_exec`).
-pub(crate) fn unblock_sighup_in_child() -> std::io::Result<()> {
+/// Restores the default signal mask for spawned child processes. Only
+/// async-signal-safe libc calls are used (required by `pre_exec`).
+pub(crate) fn unblock_child_signals() -> std::io::Result<()> {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut set) != 0 || libc::sigaddset(&mut set, libc::SIGHUP) != 0 {
+        if libc::sigemptyset(&mut set) != 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
+            if libc::sigaddset(&mut set, signal) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
         if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
             return Err(std::io::Error::last_os_error());
@@ -223,20 +261,34 @@ pub(crate) fn unblock_sighup_in_child() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Installs the SIGHUP configuration-reload event source before any threads
-/// inherit the process signal mask (FR-WM-024). The calloop signals source
-/// uses signalfd; SIGHUP is blocked on the main thread and handled in the
-/// event loop without terminating the compositor.
-fn install_reload_signal(
+/// Installs the signalfd event source before any threads or children inherit
+/// the process signal mask: SIGHUP reloads configuration (FR-WM-024),
+/// SIGTERM/SIGINT shut down cleanly (FR-WM-006), and SIGCHLD reaps and
+/// supervises the shell/greeter children (FR-WM-006/007).
+fn install_signal_handlers(
     event_loop: &EventLoop<'static, FoxycatWm>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let signals = Signals::new(&[Signal::SIGHUP])?;
+    let signals = Signals::new(&[
+        Signal::SIGHUP,
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGCHLD,
+    ])?;
     event_loop
         .handle()
         .insert_source(signals, |event, _, state: &mut FoxycatWm| {
-            if event.signal() == Signal::SIGHUP {
-                tracing::info!("received SIGHUP; reloading WM configuration");
-                state.reload_config();
+            match event.signal() {
+                Signal::SIGHUP => {
+                    tracing::info!("received SIGHUP; reloading WM configuration");
+                    state.reload_config();
+                }
+                Signal::SIGTERM | Signal::SIGINT => {
+                    state.shutdown();
+                }
+                Signal::SIGCHLD => {
+                    state.reap_children();
+                }
+                _ => {}
             }
         })
         .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
@@ -297,5 +349,20 @@ mod tests {
         }
         assert!(parse_args(args(&["--backend"])).is_err());
         assert!(parse_args(args(&["--backend", "headless"])).is_err());
+    }
+
+    /// REQ: FR-WM-007 — greeter mode is selected by `--greeter`, works with
+    /// the nested test backend, and rejects combining it with user commands.
+    #[test]
+    fn parses_greeter_mode_flag() {
+        match parse_args(args(&["--greeter", "--winit"])) {
+            Ok(Args::Run(options)) => {
+                assert!(options.greeter);
+                assert_eq!(options.backend, BackendChoice::Winit);
+                assert!(options.command.is_none());
+            }
+            _ => panic!("expected greeter run"),
+        }
+        assert!(parse_args(args(&["--greeter", "-c", "client"])).is_err());
     }
 }

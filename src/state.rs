@@ -128,6 +128,9 @@ pub struct FoxycatWm {
     // Layer-shell keyboard focus (FR-WM-012)
     pub(crate) layer_keyboard_focus: Option<crate::layer_focus::LayerKeyboardFocus>,
 
+    // Session process lifecycle (FR-WM-006/007)
+    pub(crate) lifecycle: crate::lifecycle::LifecycleState,
+
     // Screencopy (FR-WM-025)
     pub(crate) screencopy_backend: Option<Rc<RefCell<dyn crate::screencopy::ScreencopyBackend>>>,
 
@@ -281,6 +284,7 @@ impl FoxycatWm {
             pending_command: None,
             active_session_lock: None,
             layer_keyboard_focus: None,
+            lifecycle: crate::lifecycle::LifecycleState::default(),
             screencopy_backend: None,
             ipc_handle,
             _ipc_server: ipc_server,
@@ -1242,20 +1246,17 @@ impl FoxycatWm {
         }
     }
 
-    fn spawn_app(&self, program: &str, args: &[&str]) {
+    fn spawn_app(&mut self, program: &str, args: &[&str]) {
         let mut command = ProcessCommand::new(program);
         command.args(args);
-        // SIGHUP is blocked in the compositor for signalfd-based reloads;
-        // restore default mask disposition in spawned children.
-        unsafe {
-            std::os::unix::process::CommandExt::pre_exec(
-                &mut command,
-                crate::unblock_sighup_in_child,
-            );
-        }
+        // SIGHUP/SIGTERM/SIGINT/SIGCHLD are blocked in the compositor for
+        // signalfd-based handling; restore the default mask in spawned
+        // children.
+        crate::lifecycle::configure_child_command(&mut command);
         match command.spawn() {
             Ok(child) => {
-                tracing::info!(program, pid = child.id(), "spawned app for keybinding")
+                tracing::info!(program, pid = child.id(), "spawned app for keybinding");
+                self.lifecycle.aux_children.push(child);
             }
             Err(error) => {
                 tracing::warn!(program, %error, "failed to spawn app for keybinding")
