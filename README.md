@@ -2,7 +2,7 @@
 
 FoxyCat's Wayland compositor and window manager built on [Smithay](https://github.com/Smithay/smithay) (MIT).
 
-Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activation, primary selection, SIGHUP config reload, remaining v1 protocols, session lock, screencopy and layer-shell input focus priority**.
+Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activation, primary selection, SIGHUP config reload, remaining v1 protocols, session lock, screencopy, layer-shell input focus priority and session/greeter lifecycle**.
 
 ## Current status
 
@@ -24,10 +24,11 @@ Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activat
 - **Server-side decorations (FR-WM-011):** advertises `zxdg_decoration_manager_v1` and answers clients that request it with server-side mode; manages toplevels not using xdg-decoration without compositor titlebars (no double decorations). Draws a theme-token titlebar (surface/border/primary accent colors, rounded top corners, typography token font, spacing/radii metrics, close/minimize/maximize glyphs from the bundled MIT `foxycat-theme` icon set), follows title/activation/resize changes and renders via a damage-tracked memory buffer element. Hit-testing handles titlebar drag, double-click maximize/restore, minimize/maximize/close buttons and 8-direction resize borders; minimizing and maximize/snap geometry account for the titlebar. XWayland toplevels always receive the same server-side decorations.
 - **Keybinding execution (FR-WM-020):** keyboard input filter matches configured chords (`Modifiers` + xkbcommon keysym name, keysym names case-insensitive) and executes actions: spawn `foxycat-terminal` / `foxycat-files`, `foxycat-shell --toggle-launcher` / `--lock`, MRU Alt+Tab / Alt+Shift+Tab cycling (restores minimized windows), close focused toplevel, workspace next/previous, move focused window to next/previous workspace and follow, snap left/right (half work area via Tiled states + configure size), toggle maximize, restore/unmaximize or minimize (`Super+Down`); unmatched keys are forwarded to the focused client
 - Work area excludes layer-shell exclusive zones; minimized windows are unmapped and restored by focus/cycle/IPC `focus_toplevel`
-- CLI: `foxycat-wm [--backend auto|udev|winit] [-c|--command PROGRAM [ARGS...]]` (optionally spawns a Wayland client inside the compositor; the command is started after XWayland is ready when available so it inherits `DISPLAY`, or immediately with a diagnostic when XWayland is unavailable; `--udev`/`--winit` aliases)
+- **Session lifecycle (FR-WM-006/007):** normal mode starts the IPC server and XWayland (when available), then launches `foxycat-shell` after XWayland is ready so it inherits the session environment (`WAYLAND_DISPLAY`, `DISPLAY` when available, `XDG_RUNTIME_DIR`, XDG session variables). Unexpected shell exits log a diagnostic and restart after a 1-second backoff; shutdown via SIGTERM/SIGINT (or event loop exit) terminates tracked children without restarting the shell. `--greeter` runs the same compositor as a minimal greeter: starts the IPC server and launches `foxycat-dm greeter` inheriting `GREETD_SOCK`, starts no shell/XWayland/`-c` user commands, and propagates the greeter exit status (0 exits cleanly; abnormal exits non-zero). Child processes get the default signal mask restored before exec.
+- CLI: `foxycat-wm [--backend auto|udev|winit] [--greeter] [-c|--command PROGRAM [ARGS...]]` (optionally spawns a Wayland client inside the compositor; the command is started after XWayland is ready when available so it inherits `DISPLAY`, or immediately with a diagnostic when XWayland is unavailable; `--udev`/`--winit` aliases; `--greeter` cannot be combined with `-c`)
 - Set `WAYLAND_DISPLAY` for children automatically; listen socket auto-selected
 
-Not yet implemented in this milestone: shell/greeter lifecycle and `--greeter` mode, and Wayland DnD transport. These follow in subsequent milestones.
+Not yet implemented in this milestone: Wayland DnD transport. This follows in a subsequent milestone.
 
 ## Build and run
 
