@@ -2,7 +2,7 @@
 
 FoxyCat's Wayland compositor and window manager built on [Smithay](https://github.com/Smithay/smithay) (MIT).
 
-Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activation, primary selection, SIGHUP config reload, remaining v1 protocols, session lock, screencopy, layer-shell input focus priority and session/greeter lifecycle**.
+Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activation, primary selection, SIGHUP config reload, remaining v1 protocols, session lock, screencopy, layer-shell input focus priority, session/greeter lifecycle and Wayland DnD transport**.
 
 ## Current status
 
@@ -25,10 +25,11 @@ Implements `SPEC-WM-001`. Current milestone: **XWayland integration, xdg-activat
 - **Keybinding execution (FR-WM-020):** keyboard input filter matches configured chords (`Modifiers` + xkbcommon keysym name, keysym names case-insensitive) and executes actions: spawn `foxycat-terminal` / `foxycat-files`, `foxycat-shell --toggle-launcher` / `--lock`, MRU Alt+Tab / Alt+Shift+Tab cycling (restores minimized windows), close focused toplevel, workspace next/previous, move focused window to next/previous workspace and follow, snap left/right (half work area via Tiled states + configure size), toggle maximize, restore/unmaximize or minimize (`Super+Down`); unmatched keys are forwarded to the focused client
 - Work area excludes layer-shell exclusive zones; minimized windows are unmapped and restored by focus/cycle/IPC `focus_toplevel`
 - **Session lifecycle (FR-WM-006/007):** normal mode starts the IPC server and XWayland (when available), then launches `foxycat-shell` after XWayland is ready so it inherits the session environment (`WAYLAND_DISPLAY`, `DISPLAY` when available, `XDG_RUNTIME_DIR`, XDG session variables). Unexpected shell exits log a diagnostic and restart after a 1-second backoff; shutdown via SIGTERM/SIGINT (or event loop exit) terminates tracked children without restarting the shell. `--greeter` runs the same compositor as a minimal greeter: starts the IPC server and launches `foxycat-dm greeter` inheriting `GREETD_SOCK`, starts no shell/XWayland/`-c` user commands, and propagates the greeter exit status (0 exits cleanly; abnormal exits non-zero). Child processes get the default signal mask restored before exec.
+- **Wayland drag-and-drop transport (FR-WM-009, FR-FILES-020):** client-initiated `wl_data_device` drags use Smithay's data source/offer transport (MIME offers, copy/move/ask action negotiation, pipe transfer, drop/finish/cancel). The optional drag icon surface is tracked, follows the pointer with `wl_surface.offset` buffer deltas, renders above windows/layers/cursor on winit and udev, receives frame callbacks, and is cleared on drop/cancel and session lock. XWayland clipboard/primary selection bridging remains active.
 - CLI: `foxycat-wm [--backend auto|udev|winit] [--greeter] [-c|--command PROGRAM [ARGS...]]` (optionally spawns a Wayland client inside the compositor; the command is started after XWayland is ready when available so it inherits `DISPLAY`, or immediately with a diagnostic when XWayland is unavailable; `--udev`/`--winit` aliases; `--greeter` cannot be combined with `-c`)
 - Set `WAYLAND_DISPLAY` for children automatically; listen socket auto-selected
 
-Not yet implemented in this milestone: Wayland DnD transport. This follows in a subsequent milestone.
+No FR-WM requirements remain unimplemented in this milestone; hardware udev/DRM behavior still requires verification on a real seat.
 
 ## Build and run
 

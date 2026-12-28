@@ -9,7 +9,10 @@ use smithay::{
         Seat, SeatHandler, SeatState,
         pointer::{CursorImageStatus, PointerHandle},
     },
-    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
+    },
     utils::{Logical, Point},
     wayland::{
         idle_inhibit::IdleInhibitHandler,
@@ -126,7 +129,26 @@ impl PrimarySelectionHandler for FoxycatWm {
     }
 }
 
-impl ClientDndGrabHandler for FoxycatWm {}
+impl ClientDndGrabHandler for FoxycatWm {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.dnd_icon = icon.map(crate::dnd::DndIcon::new);
+        tracing::debug!(
+            has_icon = self.dnd_icon.is_some(),
+            "client drag-and-drop started"
+        );
+    }
+
+    fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
+        self.dnd_icon = None;
+        tracing::debug!(validated, "client drag-and-drop finished");
+    }
+}
+
 impl ServerDndGrabHandler for FoxycatWm {}
 
 impl DataDeviceHandler for FoxycatWm {

@@ -18,8 +18,8 @@ use smithay::{
 
 use crate::{
     FoxycatWm,
+    output_render::OutputRenderElement,
     screencopy::{ScreencopyBackend, ScreencopyRequest, capture_output_to_shm},
-    window::WmRenderElement,
 };
 
 struct WinitScreencopyBackend {
@@ -110,37 +110,43 @@ pub fn init_winit(
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
-                        if locked {
-                            let elements =
-                                state.lock_render_elements::<GlesRenderer>(renderer, &output);
-                            damage_tracker
-                                .render_output(
-                                    renderer,
-                                    &mut framebuffer,
-                                    0,
-                                    &elements,
-                                    [0.0, 0.0, 0.0, 1.0],
-                                )
-                                .unwrap();
-                        } else {
-                            smithay::desktop::space::render_output::<
-                                _,
-                                WmRenderElement<GlesRenderer>,
-                                _,
-                                _,
-                            >(
-                                &output,
-                                renderer,
-                                &mut framebuffer,
-                                1.0,
-                                0,
-                                [&state.space],
-                                &[],
-                                &mut damage_tracker,
-                                [0.1, 0.1, 0.1, 1.0],
+                        let (elements, clear_color): (
+                            Vec<OutputRenderElement<GlesRenderer>>,
+                            [f32; 4],
+                        ) = if locked {
+                            (
+                                state
+                                    .lock_render_elements::<GlesRenderer>(renderer, &output)
+                                    .into_iter()
+                                    .map(OutputRenderElement::Surface)
+                                    .collect(),
+                                [0.0, 0.0, 0.0, 1.0],
                             )
+                        } else {
+                            let mut elements: Vec<OutputRenderElement<GlesRenderer>> =
+                                smithay::desktop::space::space_render_elements(
+                                    renderer,
+                                    [&state.space],
+                                    &output,
+                                    1.0,
+                                )
+                                .unwrap()
+                                .into_iter()
+                                .map(OutputRenderElement::Space)
+                                .collect();
+                            let dnd_icon: Vec<OutputRenderElement<GlesRenderer>> =
+                                crate::dnd::dnd_icon_render_elements(state, renderer, &output)
+                                    .into_iter()
+                                    .map(OutputRenderElement::Surface)
+                                    .collect();
+                            if !dnd_icon.is_empty() {
+                                elements.splice(0..0, dnd_icon);
+                            }
+                            (elements, [0.1, 0.1, 0.1, 1.0])
+                        };
+                        damage_tracker
+                            .render_output(renderer, &mut framebuffer, 0, &elements, clear_color)
                             .unwrap();
-                        }
                     }
                     backend.submit(Some(&[damage])).unwrap();
                     state.session_lock_frame_presented(&output);
@@ -161,6 +167,12 @@ pub fn init_winit(
                                 Some(output.clone())
                             });
                         }
+                        crate::dnd::send_dnd_icon_frame_callbacks(
+                            state,
+                            &output,
+                            now,
+                            Some(Duration::ZERO),
+                        );
                     }
 
                     state.space.refresh();

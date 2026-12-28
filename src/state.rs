@@ -128,6 +128,9 @@ pub struct FoxycatWm {
     // Layer-shell keyboard focus (FR-WM-012)
     pub(crate) layer_keyboard_focus: Option<crate::layer_focus::LayerKeyboardFocus>,
 
+    // Client drag-and-drop drag icon (FR-WM-009)
+    pub(crate) dnd_icon: Option<crate::dnd::DndIcon>,
+
     // Session process lifecycle (FR-WM-006/007)
     pub(crate) lifecycle: crate::lifecycle::LifecycleState,
 
@@ -284,6 +287,7 @@ impl FoxycatWm {
             pending_command: None,
             active_session_lock: None,
             layer_keyboard_focus: None,
+            dnd_icon: None,
             lifecycle: crate::lifecycle::LifecycleState::default(),
             screencopy_backend: None,
             ipc_handle,
