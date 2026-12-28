@@ -82,6 +82,7 @@ impl FoxycatWm {
         }
         let serial = SERIAL_COUNTER.next_serial();
         self.layer_keyboard_focus = None;
+        self.dnd_icon = None;
         self.set_focus_by_id(None, serial);
     }
 

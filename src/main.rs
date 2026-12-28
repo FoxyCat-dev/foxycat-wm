@@ -2,6 +2,7 @@
 
 mod config;
 mod decorations;
+mod dnd;
 mod focus;
 mod grabs;
 mod handlers;
@@ -10,6 +11,7 @@ mod ipc_bridge;
 mod layer_focus;
 mod lifecycle;
 mod output_config;
+mod output_render;
 mod screencopy;
 mod session_lock;
 mod state;

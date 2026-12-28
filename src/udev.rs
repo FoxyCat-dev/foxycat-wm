@@ -35,12 +35,11 @@ use smithay::{
             Bind, ExportMem, ImportAll, ImportDma, ImportDmaWl, ImportMem, ImportMemWl, Offscreen,
             Renderer, Texture,
             element::{
-                Element, Id, Kind, RenderElement, UnderlyingStorage,
+                Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             },
             gles::{GlesRenderer, GlesTexture},
             pixman::PixmanRenderer,
-            utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
         session::{
             Event as SessionEvent, Session,
@@ -48,10 +47,7 @@ use smithay::{
         },
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
-    desktop::{
-        layer_map_for_output,
-        space::{SpaceRenderElements, space_render_elements},
-    },
+    desktop::{layer_map_for_output, space::space_render_elements},
     output::{Mode as WlMode, Output, PhysicalProperties, Scale as OutputScale},
     reexports::{
         calloop::{
@@ -63,7 +59,7 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::{backend::GlobalId, protocol::wl_buffer},
     },
-    utils::{Buffer as BufferCoords, DeviceFd, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{DeviceFd, Physical, Point, Scale, Size, Transform},
 };
 
 use crate::{
@@ -73,6 +69,7 @@ use crate::{
         ConnectorDescriptor, ModeDescriptor, ResolvedOutput, resolve_outputs,
         transform_for_rotation,
     },
+    output_render::OutputRenderElement,
     screencopy::{ScreencopyBackend, ScreencopyRequest, capture_output_to_shm},
     window::WmRenderElement,
 };
@@ -81,131 +78,6 @@ type UdevAllocator = GbmAllocator<DrmDeviceFd>;
 type UdevExporter = GbmFramebufferExporter<DrmDeviceFd>;
 type UdevDrmOutput = DrmOutput<UdevAllocator, UdevExporter, (), DrmDeviceFd>;
 type UdevDrmOutputManager = DrmOutputManager<UdevAllocator, UdevExporter, (), DrmDeviceFd>;
-
-/// Render elements used by the udev/DRM backend: space elements (windows and
-/// layer-shell surfaces) plus the software cursor.
-enum UdevRenderElement<R>
-where
-    R: Renderer + ImportAll + ImportMemWl + ImportDmaWl + ImportMem,
-    R::TextureId: Clone + Texture + Send + 'static,
-    R::Error: std::error::Error + Send + Sync + 'static,
-{
-    Space(SpaceRenderElements<R, WmRenderElement<R>>),
-    Cursor(MemoryRenderBufferRenderElement<R>),
-}
-
-impl<R> Element for UdevRenderElement<R>
-where
-    R: Renderer + ImportAll + ImportMemWl + ImportDmaWl + ImportMem,
-    R::TextureId: Clone + Texture + Send + 'static,
-    R::Error: std::error::Error + Send + Sync + 'static,
-{
-    fn id(&self) -> &Id {
-        match self {
-            Self::Space(element) => element.id(),
-            Self::Cursor(element) => element.id(),
-        }
-    }
-
-    fn current_commit(&self) -> CommitCounter {
-        match self {
-            Self::Space(element) => element.current_commit(),
-            Self::Cursor(element) => element.current_commit(),
-        }
-    }
-
-    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
-        match self {
-            Self::Space(element) => element.location(scale),
-            Self::Cursor(element) => element.location(scale),
-        }
-    }
-
-    fn src(&self) -> Rectangle<f64, BufferCoords> {
-        match self {
-            Self::Space(element) => element.src(),
-            Self::Cursor(element) => element.src(),
-        }
-    }
-
-    fn transform(&self) -> Transform {
-        match self {
-            Self::Space(element) => element.transform(),
-            Self::Cursor(element) => element.transform(),
-        }
-    }
-
-    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        match self {
-            Self::Space(element) => element.geometry(scale),
-            Self::Cursor(element) => element.geometry(scale),
-        }
-    }
-
-    fn damage_since(
-        &self,
-        scale: Scale<f64>,
-        commit: Option<CommitCounter>,
-    ) -> DamageSet<i32, Physical> {
-        match self {
-            Self::Space(element) => element.damage_since(scale, commit),
-            Self::Cursor(element) => element.damage_since(scale, commit),
-        }
-    }
-
-    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        match self {
-            Self::Space(element) => element.opaque_regions(scale),
-            Self::Cursor(element) => element.opaque_regions(scale),
-        }
-    }
-
-    fn alpha(&self) -> f32 {
-        match self {
-            Self::Space(element) => element.alpha(),
-            Self::Cursor(element) => element.alpha(),
-        }
-    }
-
-    fn kind(&self) -> Kind {
-        match self {
-            Self::Space(element) => element.kind(),
-            Self::Cursor(element) => element.kind(),
-        }
-    }
-}
-
-impl<R> RenderElement<R> for UdevRenderElement<R>
-where
-    R: Renderer + ImportAll + ImportMemWl + ImportDmaWl + ImportMem,
-    R::TextureId: Clone + Texture + Send + 'static,
-    R::Error: std::error::Error + Send + Sync + 'static,
-{
-    fn draw(
-        &self,
-        frame: &mut R::Frame<'_, '_>,
-        src: Rectangle<f64, BufferCoords>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-    ) -> Result<(), R::Error> {
-        match self {
-            Self::Space(element) => {
-                RenderElement::draw(element, frame, src, dst, damage, opaque_regions)
-            }
-            Self::Cursor(element) => {
-                RenderElement::draw(element, frame, src, dst, damage, opaque_regions)
-            }
-        }
-    }
-
-    fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        match self {
-            Self::Space(element) => element.underlying_storage(renderer),
-            Self::Cursor(element) => element.underlying_storage(renderer),
-        }
-    }
-}
 
 struct UdevScreencopyBackend<R, T>
 where
@@ -1049,14 +921,17 @@ where
             .unwrap_or_default();
 
         let locked = wm.session_locked();
-        let elements = if locked {
+        let mut elements: Vec<OutputRenderElement<R>> = if locked {
             wm.lock_render_elements(renderer, &surface.output)
                 .into_iter()
-                .map(SpaceRenderElements::Surface)
-                .collect::<Vec<_>>()
+                .map(OutputRenderElement::Surface)
+                .collect()
         } else {
             match space_render_elements(renderer, [&wm.space], &surface.output, 1.0) {
-                Ok(space_elements) => space_elements,
+                Ok(space_elements) => space_elements
+                    .into_iter()
+                    .map(OutputRenderElement::Space)
+                    .collect(),
                 Err(error) => {
                     tracing::warn!(?error, "failed to collect render elements");
                     break 'render RenderOutcome {
@@ -1066,10 +941,6 @@ where
                 }
             }
         };
-        let mut elements = elements
-            .into_iter()
-            .map(UdevRenderElement::Space)
-            .collect::<Vec<_>>();
         if output_geometry.to_f64().contains(pointer_location) {
             let cursor_physical: Point<f64, Physical> =
                 (pointer_location - output_geometry.loc.to_f64()).to_physical(scale);
@@ -1087,7 +958,17 @@ where
                 None,
                 Kind::Cursor,
             ) {
-                elements.push(UdevRenderElement::Cursor(cursor));
+                elements.insert(0, OutputRenderElement::Cursor(cursor));
+            }
+        }
+        if !locked {
+            let dnd_icon: Vec<OutputRenderElement<R>> =
+                crate::dnd::dnd_icon_render_elements(wm, renderer, &surface.output)
+                    .into_iter()
+                    .map(OutputRenderElement::Surface)
+                    .collect();
+            if !dnd_icon.is_empty() {
+                elements.splice(0..0, dnd_icon);
             }
         }
 
@@ -1133,6 +1014,7 @@ where
                     for layer in layers {
                         layer.send_frame(&output, now, None, |_, _| Some(output.clone()));
                     }
+                    crate::dnd::send_dnd_icon_frame_callbacks(wm, &output, now, None);
                 }
                 RenderOutcome {
                     queued: true,
