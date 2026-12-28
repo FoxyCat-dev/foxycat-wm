@@ -81,11 +81,12 @@ impl FoxycatWm {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), 0);
         }
         let serial = SERIAL_COUNTER.next_serial();
+        self.layer_keyboard_focus = None;
         self.set_focus_by_id(None, serial);
     }
 
     /// Recomputes pointer focus at the current pointer position.
-    fn refresh_pointer_focus(&mut self) {
+    pub(crate) fn refresh_pointer_focus(&mut self) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -404,6 +405,8 @@ impl SessionLockHandler for FoxycatWm {
         } else {
             self.set_focus_by_id(None, serial);
         }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.sync_layer_keyboard_focus(serial);
         self.refresh_pointer_focus();
         tracing::info!("session unlocked");
     }

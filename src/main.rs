@@ -7,6 +7,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc_bridge;
+mod layer_focus;
 mod output_config;
 mod screencopy;
 mod session_lock;

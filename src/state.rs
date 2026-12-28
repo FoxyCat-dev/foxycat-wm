@@ -125,6 +125,9 @@ pub struct FoxycatWm {
     // Session lock state (FR-WM-014)
     pub(crate) active_session_lock: Option<crate::session_lock::ActiveSessionLock>,
 
+    // Layer-shell keyboard focus (FR-WM-012)
+    pub(crate) layer_keyboard_focus: Option<crate::layer_focus::LayerKeyboardFocus>,
+
     // Screencopy (FR-WM-025)
     pub(crate) screencopy_backend: Option<Rc<RefCell<dyn crate::screencopy::ScreencopyBackend>>>,
 
@@ -277,6 +280,7 @@ impl FoxycatWm {
             xdisplay: None,
             pending_command: None,
             active_session_lock: None,
+            layer_keyboard_focus: None,
             screencopy_backend: None,
             ipc_handle,
             _ipc_server: ipc_server,
@@ -366,6 +370,22 @@ impl FoxycatWm {
         if self.session_locked() {
             return self.surface_under_locked(pos);
         }
+        // Overlay/top layer surfaces sit above normal windows.
+        if let Some(target) = self.top_layer_target_at(pos) {
+            return Some((FocusTarget::WlSurface(target.surface), target.origin));
+        }
+        if let Some(under) = self.window_surface_under(pos) {
+            return Some(under);
+        }
+        // Bottom/background layer surfaces sit below normal windows.
+        self.bottom_layer_target_at(pos)
+            .map(|target| (FocusTarget::WlSurface(target.surface), target.origin))
+    }
+
+    fn window_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         let (window, origin) = self.space.element_under(pos)?;
         let local = pos - origin.to_f64();
         let hit = window.hit_test(local);
@@ -493,7 +513,7 @@ impl FoxycatWm {
         }
     }
 
-    fn output_under_pointer(&self) -> Option<Output> {
+    pub(crate) fn output_under_pointer(&self) -> Option<Output> {
         if let Some(pointer) = self.seat.get_pointer() {
             let position = pointer.current_location();
             if let Some(output) = self.space.outputs().find(|output| {
@@ -868,17 +888,16 @@ impl FoxycatWm {
         }
     }
 
-    /// Updates keyboard focus, activated window states, and IPC focus state.
-    /// Focusing a minimized toplevel restores (remaps) it when its workspace
-    /// is active. Updates the MRU focus history.
-    pub(crate) fn set_focus_by_id(&mut self, toplevel_id: Option<u64>, serial: Serial) -> bool {
-        if self.session_locked() {
-            return false;
-        }
+    /// Updates activated window states, MRU focus history, and IPC focus
+    /// state for `toplevel_id` without assigning keyboard focus. Returns
+    /// `None` for an unknown toplevel id, otherwise the window focus target
+    /// (if any) for `toplevel_id`.
+    pub(crate) fn apply_toplevel_focus_state(
+        &mut self,
+        toplevel_id: Option<u64>,
+    ) -> Option<Option<FocusTarget>> {
         if let Some(id) = toplevel_id {
-            let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
-                return false;
-            };
+            let index = self.toplevels.iter().position(|entry| entry.id == id)?;
             if self.minimized.remove(&id) {
                 let window = self.toplevels[index].window.clone();
                 let location = self.toplevels[index].location;
@@ -917,9 +936,6 @@ impl FoxycatWm {
                 toplevel.send_pending_configure();
             }
         }
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, focus_target, serial);
-        }
         if let Some(id) = toplevel_id {
             self.focus_history.retain(|existing| *existing != id);
             self.focus_history.insert(0, id);
@@ -929,6 +945,43 @@ impl FoxycatWm {
             if let Some(handle) = &self.ipc_handle {
                 handle.set_focus(toplevel_id);
             }
+        }
+        Some(focus_target)
+    }
+
+    /// Updates keyboard focus, activated window states, and IPC focus state.
+    /// Focusing a minimized toplevel restores (remaps) it when its workspace
+    /// is active. Updates the MRU focus history. Layer-shell focus priority
+    /// (FR-WM-012) keeps exclusive layer surfaces focused while mapped; an
+    /// on-demand layer surface loses focus when a window/empty area is
+    /// explicitly focused.
+    pub(crate) fn set_focus_by_id(&mut self, toplevel_id: Option<u64>, serial: Serial) -> bool {
+        if self.session_locked() {
+            return false;
+        }
+        let Some(window_target) = self.apply_toplevel_focus_state(toplevel_id) else {
+            return false;
+        };
+        if self
+            .layer_keyboard_focus
+            .as_ref()
+            .is_some_and(|focus| !focus.forced)
+        {
+            self.layer_keyboard_focus = None;
+        }
+        if let Some(focus) = self.layer_keyboard_focus.as_mut()
+            && let Some(id) = toplevel_id
+        {
+            focus.restore_toplevel = Some(id);
+        }
+        let keyboard_target = match &self.layer_keyboard_focus {
+            Some(focus) if focus.forced => Some(FocusTarget::WlSurface(focus.surface.clone())),
+            _ => window_target,
+        };
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.current_focus().as_ref() != keyboard_target.as_ref()
+        {
+            keyboard.set_focus(self, keyboard_target, serial);
         }
         true
     }
@@ -1713,6 +1766,9 @@ impl WlrLayerShellHandler for FoxycatWm {
         }) {
             map.unmap_layer(&layer);
         }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.sync_layer_keyboard_focus(serial);
+        self.refresh_pointer_focus();
     }
 
     fn ack_configure(

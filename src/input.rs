@@ -143,16 +143,32 @@ impl FoxycatWm {
                         // Input goes only to lock surfaces; clicking a lock
                         // surface gives it keyboard focus.
                         self.focus_lock_surface_at(position);
-                    } else if let Some((window, origin, hit)) = self.decoration_target_at(position)
-                    {
-                        self.focus_window(&window, serial);
-                        if hit != crate::decorations::FrameHit::Content {
-                            consumed = self.handle_decoration_pointer_press(
-                                &window, origin, hit, &pointer, button, serial, time,
-                            );
-                        }
                     } else {
-                        self.set_focus_by_id(None, serial);
+                        // Ensure the button is delivered to the surface that is
+                        // actually under the pointer if layers mapped/unmapped
+                        // since the last motion event.
+                        let pointer_target = self.surface_under(position);
+                        if pointer.current_focus().as_ref()
+                            != pointer_target.as_ref().map(|(target, _)| target)
+                        {
+                            self.refresh_pointer_focus();
+                        }
+                        if let Some(target) = self.top_layer_target_at(position) {
+                            self.handle_layer_pointer_press(&target, serial);
+                        } else if let Some((window, origin, hit)) =
+                            self.decoration_target_at(position)
+                        {
+                            self.focus_window(&window, serial);
+                            if hit != crate::decorations::FrameHit::Content {
+                                consumed = self.handle_decoration_pointer_press(
+                                    &window, origin, hit, &pointer, button, serial, time,
+                                );
+                            }
+                        } else if let Some(target) = self.bottom_layer_target_at(position) {
+                            self.handle_layer_pointer_press(&target, serial);
+                        } else {
+                            self.set_focus_by_id(None, serial);
+                        }
                     }
                 }
 
