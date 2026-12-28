@@ -85,6 +85,7 @@ impl FoxycatWm {
                     },
                 );
                 pointer.frame(self);
+                self.refresh_pointer_cursor();
                 if !pointer.is_grabbed() && !self.session_locked() {
                     self.update_decoration_hover(pos);
                 }
@@ -124,6 +125,7 @@ impl FoxycatWm {
                     },
                 );
                 pointer.frame(self);
+                self.refresh_pointer_cursor();
                 if !pointer.is_grabbed() && !self.session_locked() {
                     self.update_decoration_hover(pos);
                 }
@@ -184,6 +186,7 @@ impl FoxycatWm {
                     );
                 }
                 pointer.frame(self);
+                self.refresh_pointer_cursor();
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();

@@ -7,7 +7,7 @@ use std::os::unix::io::OwnedFd;
 use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
-        pointer::{CursorImageStatus, PointerHandle},
+        pointer::{CursorIcon, CursorImageStatus, PointerHandle},
     },
     reexports::wayland_server::{
         Resource,
@@ -28,6 +28,7 @@ use smithay::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
             },
         },
+        tablet_manager::TabletSeatHandler,
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
@@ -43,6 +44,8 @@ use crate::{FoxycatWm, focus::FocusTarget};
 // Wl Seat
 //
 
+impl TabletSeatHandler for FoxycatWm {}
+
 impl SeatHandler for FoxycatWm {
     type KeyboardFocus = FocusTarget;
     type PointerFocus = FocusTarget;
@@ -52,7 +55,25 @@ impl SeatHandler for FoxycatWm {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        match image {
+            CursorImageStatus::Hidden => {
+                self.client_cursor_visible = false;
+            }
+            CursorImageStatus::Named(icon) => {
+                self.client_cursor_visible = true;
+                self.client_cursor_icon = icon;
+            }
+            CursorImageStatus::Surface(_) => {
+                // Legacy wl_pointer.set_cursor surfaces are not decoded yet;
+                // keep a visible default arrow instead of showing a stale
+                // shape.
+                self.client_cursor_visible = true;
+                self.client_cursor_icon = CursorIcon::Default;
+            }
+        }
+        tracing::debug!(?image, "pointer cursor image updated");
+    }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&FocusTarget>) {
         let dh = &self.display_handle;
@@ -276,3 +297,4 @@ smithay::delegate_relative_pointer!(FoxycatWm);
 smithay::delegate_session_lock!(FoxycatWm);
 smithay::delegate_xwayland_shell!(FoxycatWm);
 smithay::delegate_xwayland_keyboard_grab!(FoxycatWm);
+smithay::delegate_cursor_shape!(FoxycatWm);

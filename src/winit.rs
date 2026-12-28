@@ -11,10 +11,12 @@ use smithay::{
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
     desktop::layer_map_for_output,
+    input::pointer::CursorIcon,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{calloop::EventLoop, wayland_server::protocol::wl_buffer},
     utils::{Rectangle, Transform},
 };
+use tracing::debug;
 
 use crate::{
     FoxycatWm,
@@ -82,6 +84,7 @@ pub fn init_winit(
     backend.borrow().window().request_redraw();
 
     let backend_for_events = backend.clone();
+    let mut applied_cursor: Option<(CursorIcon, bool)> = None;
     event_loop
         .handle()
         .insert_source(winit, move |event, _, state| {
@@ -101,8 +104,13 @@ pub fn init_winit(
                     state.on_output_changed_for_lock(&output);
                     state.ipc_upsert_output(width, height);
                 }
-                WinitEvent::Input(event) => state.process_input_event(event),
+                WinitEvent::Input(event) => {
+                    state.process_input_event(event);
+                    sync_host_cursor(&backend_for_events, state, &mut applied_cursor);
+                }
                 WinitEvent::Redraw => {
+                    state.refresh_pointer_cursor();
+                    sync_host_cursor(&backend_for_events, state, &mut applied_cursor);
                     let mut backend = backend_for_events.borrow_mut();
                     let size = backend.window_size();
                     let damage = Rectangle::from_size(size);
@@ -190,4 +198,19 @@ pub fn init_winit(
         })?;
 
     Ok(())
+}
+
+fn sync_host_cursor(
+    backend: &Rc<RefCell<WinitGraphicsBackend<GlesRenderer>>>,
+    state: &FoxycatWm,
+    applied: &mut Option<(CursorIcon, bool)>,
+) {
+    let desired = (state.cursor_icon(), state.cursor_visible());
+    if *applied != Some(desired) {
+        debug!(icon = ?desired.0, visible = desired.1, "updating host window cursor");
+        let backend = backend.borrow();
+        backend.window().set_cursor(desired.0);
+        backend.window().set_cursor_visible(desired.1);
+        *applied = Some(desired);
+    }
 }
