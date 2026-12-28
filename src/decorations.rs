@@ -238,23 +238,6 @@ impl Decorations {
             }
         }
 
-        // Top accent line (active) or border line (inactive), clipped to the
-        // rounded corners.
-        let accent = if active {
-            colors.primary
-        } else {
-            colors.border
-        };
-        let accent_height = if active { 2 } else { 1 };
-        for y in 0..accent_height.min(height) {
-            for x in 0..width {
-                let coverage = top_corner_coverage(x, y, width, height, corner_radius);
-                if coverage > 0.0 {
-                    blend(out, width, x, y, accent, coverage);
-                }
-            }
-        }
-
         // Bottom separator line.
         let separator_y = height - 1;
         let separator = if active {
@@ -541,24 +524,46 @@ fn draw_icon_centered(
     if icon.width <= 0 || icon.height <= 0 {
         return;
     }
-    let x0 = rect.loc.x + (rect.size.w - icon.width) / 2;
-    let y0 = rect.loc.y + (rect.size.h - icon.height) / 2;
-    for iy in 0..icon.height {
-        let y = y0 + iy;
+    // Draw titlebar icons slightly smaller than the button so the controls
+    // feel airy like BreezeDark. Bilinear alpha sampling keeps the scaled
+    // glyphs smooth.
+    const ICON_SCALE: f32 = 0.75;
+    let target_width = ((icon.width as f32 * ICON_SCALE).round() as i32).max(1);
+    let target_height = ((icon.height as f32 * ICON_SCALE).round() as i32).max(1);
+    let x0 = rect.loc.x + (rect.size.w - target_width) / 2;
+    let y0 = rect.loc.y + (rect.size.h - target_height) / 2;
+    let scale_x = icon.width as f32 / target_width as f32;
+    let scale_y = icon.height as f32 / target_height as f32;
+    let sample_alpha = |x: i32, y: i32| -> f32 {
+        let x = x.clamp(0, icon.width - 1);
+        let y = y.clamp(0, icon.height - 1);
+        let index = ((y * icon.width + x) * 4 + 3) as usize;
+        f32::from(icon.rgba[index]) / 255.0
+    };
+    for ty in 0..target_height {
+        let y = y0 + ty;
         if y < 0 || y >= height {
             continue;
         }
-        for ix in 0..icon.width {
-            let x = x0 + ix;
+        let sy = ((ty as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (icon.height - 1) as f32);
+        let y1 = sy.floor() as i32;
+        let y2 = (y1 + 1).min(icon.height - 1);
+        let fy = sy - y1 as f32;
+        for tx in 0..target_width {
+            let x = x0 + tx;
             if x < 0 || x >= width {
                 continue;
             }
-            let pixel_index = ((iy * icon.width + ix) * 4) as usize;
-            let alpha = icon.rgba[pixel_index + 3];
-            if alpha == 0 {
-                continue;
+            let sx = ((tx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (icon.width - 1) as f32);
+            let x1 = sx.floor() as i32;
+            let x2 = (x1 + 1).min(icon.width - 1);
+            let fx = sx - x1 as f32;
+            let top = sample_alpha(x1, y1) * (1.0 - fx) + sample_alpha(x2, y1) * fx;
+            let bottom = sample_alpha(x1, y2) * (1.0 - fx) + sample_alpha(x2, y2) * fx;
+            let alpha = top * (1.0 - fy) + bottom * fy;
+            if alpha > 0.01 {
+                blend(out, width, x, y, color, alpha);
             }
-            blend(out, width, x, y, color, f32::from(alpha) / 255.0);
         }
     }
 }
@@ -671,10 +676,9 @@ mod tests {
         assert_eq!(bg[3], 255);
         let c = theme.colors.surface;
         assert_eq!(&bg[..3], &[c.r, c.g, c.b], "titlebar uses surface token");
-        // Active accent line uses primary; inactive uses border.
-        let accent = at(80, 1);
-        let primary = theme.colors.primary;
-        assert_eq!(&accent[..3], &[primary.r, primary.g, primary.b]);
+        // No top accent/border line: the top interior stays the surface color.
+        let top = at(80, 1);
+        assert_eq!(&top[..3], &[c.r, c.g, c.b], "no white line at titlebar top");
         // Bottom separator uses border.
         let sep = at(80, height - 1);
         let border = theme.colors.border;
@@ -729,7 +733,7 @@ mod tests {
         custom.render_titlebar("", width, true, None, &mut pixels);
         let bg_index = (((height - 10) * width + 80) * 4) as usize;
         assert_eq!(&pixels[bg_index..bg_index + 3], &[0x22, 0x33, 0x44]);
-        let accent_index = ((width + 80) * 4) as usize;
-        assert_eq!(&pixels[accent_index..accent_index + 3], &[0xAA, 0xBB, 0xCC]);
+        let top_index = ((width + 80) * 4) as usize;
+        assert_eq!(&pixels[top_index..top_index + 3], &[0x22, 0x33, 0x44]);
     }
 }
