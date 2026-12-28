@@ -509,7 +509,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "foxycat-config"
 version = "0.1.0"
-source = "git+https://github.com/FoxyCat-dev/foxycat-common?rev=784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa#784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa"
+source = "git+https://github.com/FoxyCat-dev/foxycat-common?rev=9b69825dbadc971f0ec918cb9a5d3e38454636ad#9b69825dbadc971f0ec918cb9a5d3e38454636ad"
 dependencies = [
  "serde",
  "serde_ignored",
@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "foxycat-ipc"
 version = "0.1.0"
-source = "git+https://github.com/FoxyCat-dev/foxycat-common?rev=784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa#784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa"
+source = "git+https://github.com/FoxyCat-dev/foxycat-common?rev=9b69825dbadc971f0ec918cb9a5d3e38454636ad#9b69825dbadc971f0ec918cb9a5d3e38454636ad"
 dependencies = [
  "serde",
  "serde_json",
@@ -530,7 +530,7 @@ dependencies = [
 [[package]]
 name = "foxycat-theme"
 version = "0.1.0"
-source = "git+https://github.com/FoxyCat-dev/foxycat-common?rev=784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa#784b6b94fc2ce0c33aee7c9deebac6d4e864f4aa"
+source = "git+https://github.com/FoxyCat-dev/foxycat-common?rev=9b69825dbadc971f0ec918cb9a5d3e38454636ad#9b69825dbadc971f0ec918cb9a5d3e38454636ad"
 dependencies = [
  "serde",
 ]
