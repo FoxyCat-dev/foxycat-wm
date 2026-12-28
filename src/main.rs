@@ -78,10 +78,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Point child clients at this compositor before starting XWayland or any
     // child processes. Clear any inherited DISPLAY so children only receive
-    // one when this compositor's XWayland is ready (FR-WM-013).
+    // one when this compositor's XWayland is ready (FR-WM-013), and export the
+    // FoxyCat session identity for normal desktop sessions (FR-SYS-003).
     unsafe {
         std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
         std::env::remove_var("DISPLAY");
+        if !greeter_mode {
+            for (key, value) in session_child_environment() {
+                std::env::set_var(key, value);
+            }
+        }
     }
     eprintln!(
         "foxycat-wm: compositor listening on WAYLAND_DISPLAY={} (backend={}, mode={})",
@@ -298,9 +304,29 @@ fn install_signal_handlers(
     Ok(())
 }
 
+fn session_child_environment() -> [(&'static str, &'static str); 2] {
+    [
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("XDG_CURRENT_DESKTOP", "FoxyCat"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: FR-SYS-003 — normal sessions export the Wayland session type and
+    /// FoxyCat desktop name to every child process.
+    #[test]
+    fn session_environment_exports_foxycat_identity() {
+        assert_eq!(
+            session_child_environment(),
+            [
+                ("XDG_SESSION_TYPE", "wayland"),
+                ("XDG_CURRENT_DESKTOP", "FoxyCat"),
+            ]
+        );
+    }
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
