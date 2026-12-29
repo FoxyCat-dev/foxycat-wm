@@ -838,14 +838,18 @@ impl FoxycatWm {
     }
 
     /// Called when a client requests `zxdg_toplevel_decoration_v1` or asks for
-    /// a mode. FoxyCat always answers with server-side decorations for such
-    /// clients (FR-WM-011).
-    pub(crate) fn apply_server_side_decoration(
+    /// a mode. FoxyCat prefers server-side decorations when the client requests
+    /// server-side or leaves the preference unset, and honors client-side
+    /// requests so clients that draw their own decorations (for example Chrome)
+    /// do not render a double titlebar (`SPEC-WM-001` FR-WM-011).
+    pub(crate) fn apply_decoration_mode(
         &mut self,
         toplevel: &XdgToplevelSurface,
         requested_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
     ) {
         let surface = toplevel.wl_surface();
+        let chosen_mode = chosen_decoration_mode(requested_mode);
+        let server_side = chosen_mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
         if let Some(entry) = self.toplevels.iter().find(|entry| {
             entry
                 .window
@@ -853,23 +857,41 @@ impl FoxycatWm {
                 .is_some_and(|t| t.wl_surface() == surface)
         }) {
             let was_server_side = entry.window.server_side();
-            entry.window.set_server_side(true);
+            entry.window.set_server_side(server_side);
             entry.window.sync_content_size();
-            if !was_server_side {
+            if was_server_side != server_side {
                 tracing::info!(
                     toplevel_id = entry.id,
                     requested_mode = ?requested_mode,
-                    "xdg-decoration negotiated: server-side decorations enabled"
+                    chosen_mode = ?chosen_mode,
+                    "xdg-decoration negotiated"
                 );
             }
         }
         if let Some(mode) = requested_mode {
-            tracing::debug!(?mode, "client requested decoration mode; using server-side");
+            tracing::debug!(
+                ?mode,
+                chosen_mode = ?chosen_mode,
+                "client requested decoration mode"
+            );
         }
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            state.decoration_mode = Some(chosen_mode);
         });
-        toplevel.send_pending_configure();
+        let initial_configure_sent = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .map(|data| data.lock().unwrap().initial_configure_sent)
+                .unwrap_or(false)
+        });
+        // Defer the initial decoration configure until the client states its
+        // preference or commits the surface (which sends the initial xdg
+        // configure containing the pending decoration mode). This avoids a
+        // transient server-side configure before a client-side request.
+        if requested_mode.is_some() || initial_configure_sent {
+            toplevel.send_pending_configure();
+        }
     }
 
     pub(crate) fn on_toplevel_destroyed(&mut self, surface: &WlSurface) {
@@ -1844,5 +1866,37 @@ impl WlrLayerShellHandler for FoxycatWm {
         _surface: wl_surface::WlSurface,
         _configure: LayerSurfaceConfigure,
     ) {
+    }
+}
+
+fn chosen_decoration_mode(
+    requested_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+) -> zxdg_toplevel_decoration_v1::Mode {
+    match requested_mode {
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
+            zxdg_toplevel_decoration_v1::Mode::ClientSide
+        }
+        _ => zxdg_toplevel_decoration_v1::Mode::ServerSide,
+    }
+}
+
+#[cfg(test)]
+mod decoration_tests {
+    use super::*;
+    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+
+    // REQ: FR-WM-011 — server-side is preferred when requested or unset;
+    // client-side requests are honored to avoid double titlebars.
+    #[test]
+    fn decoration_mode_prefers_server_side_unless_client_requests_client_side() {
+        assert_eq!(chosen_decoration_mode(None), Mode::ServerSide);
+        assert_eq!(
+            chosen_decoration_mode(Some(Mode::ServerSide)),
+            Mode::ServerSide
+        );
+        assert_eq!(
+            chosen_decoration_mode(Some(Mode::ClientSide)),
+            Mode::ClientSide
+        );
     }
 }
