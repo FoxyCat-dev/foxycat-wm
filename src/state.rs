@@ -38,6 +38,7 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState, with_states},
         cursor_shape::CursorShapeManagerState,
         idle_inhibit::IdleInhibitManagerState,
+        input_method::InputMethodManagerState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
@@ -56,6 +57,7 @@ use smithay::{
         shm::ShmState,
         single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
+        text_input::TextInputManagerState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
         xwayland_keyboard_grab::XWaylandKeyboardGrabState,
@@ -175,6 +177,8 @@ pub struct FoxycatWm {
     pub(crate) idle_inhibitors: HashMap<WlSurface, usize>,
     pub relative_pointer_state: RelativePointerManagerState,
     pub session_lock_state: SessionLockManagerState,
+    pub text_input_manager_state: TextInputManagerState,
+    pub input_method_manager_state: InputMethodManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
     pub popups: PopupManager,
@@ -216,6 +220,9 @@ impl FoxycatWm {
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let text_input_manager_state = TextInputManagerState::new::<Self>(&dh);
+        let input_method_manager_state =
+            InputMethodManagerState::new::<Self, _>(&dh, |_client| true);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
         let _screencopy_global = dh.create_global::<Self, ZwlrScreencopyManagerV1, _>(3, ());
@@ -327,6 +334,8 @@ impl FoxycatWm {
             idle_inhibitors: HashMap::new(),
             relative_pointer_state,
             session_lock_state,
+            text_input_manager_state,
+            input_method_manager_state,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             popups,
