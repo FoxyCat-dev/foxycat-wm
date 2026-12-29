@@ -214,15 +214,15 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<ManagedWindow>, su
 
 impl XdgDecorationHandler for FoxycatWm {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        self.apply_server_side_decoration(&toplevel, None);
+        self.apply_decoration_mode(&toplevel, None);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
-        self.apply_server_side_decoration(&toplevel, Some(mode));
+        self.apply_decoration_mode(&toplevel, Some(mode));
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.apply_server_side_decoration(&toplevel, None);
+        self.apply_decoration_mode(&toplevel, None);
     }
 }
 
