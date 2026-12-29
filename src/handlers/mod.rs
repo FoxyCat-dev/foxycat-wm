@@ -5,6 +5,7 @@ mod xdg_shell;
 use std::os::unix::io::OwnedFd;
 
 use smithay::{
+    desktop::{PopupKind, PopupManager, find_popup_root_surface},
     input::{
         Seat, SeatHandler, SeatState,
         pointer::{CursorIcon, CursorImageStatus, PointerHandle},
@@ -13,9 +14,10 @@ use smithay::{
         Resource,
         protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
     },
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         idle_inhibit::IdleInhibitHandler,
+        input_method::{InputMethodHandler, PopupSurface as InputMethodPopupSurface},
         output::OutputHandler,
         pointer_constraints::PointerConstraintsHandler,
         selection::{
@@ -276,8 +278,56 @@ impl XWaylandKeyboardGrabHandler for FoxycatWm {
 impl OutputHandler for FoxycatWm {}
 
 //
+// Text input and input methods (FR-WM-026)
+//
+
+impl InputMethodHandler for FoxycatWm {
+    fn new_popup(&mut self, surface: InputMethodPopupSurface) {
+        let popup = PopupKind::InputMethod(surface);
+        tracing::debug!(
+            surface = ?popup.wl_surface(),
+            "input method popup created"
+        );
+        if let Err(error) = self.popups.track_popup(popup) {
+            tracing::warn!(?error, "failed to track input method popup");
+        }
+    }
+
+    fn dismiss_popup(&mut self, surface: InputMethodPopupSurface) {
+        let popup = PopupKind::InputMethod(surface);
+        match find_popup_root_surface(&popup) {
+            Ok(root) => {
+                if let Err(error) = PopupManager::dismiss_popup(&root, &popup) {
+                    tracing::debug!(?error, "input method popup root is gone");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(?error, "input method popup has no live parent");
+            }
+        }
+    }
+
+    fn popup_repositioned(&mut self, surface: InputMethodPopupSurface) {
+        tracing::debug!(
+            location = ?surface.location(),
+            "input method popup repositioned"
+        );
+    }
+
+    fn parent_geometry(&self, _parent: &WlSurface) -> Rectangle<i32, Logical> {
+        // Text-input cursor rectangles are relative to the focused client's
+        // content surface, which matches the origin used when rendering the
+        // window/layer and its attached input-method popup.
+        Rectangle::default()
+    }
+}
+
+//
 // Protocol dispatch delegation (Smithay 0.7.1 per-protocol macros)
 //
+
+smithay::delegate_input_method_manager!(FoxycatWm);
+smithay::delegate_text_input_manager!(FoxycatWm);
 
 smithay::delegate_compositor!(FoxycatWm);
 smithay::delegate_output!(FoxycatWm);
