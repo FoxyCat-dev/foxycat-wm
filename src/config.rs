@@ -7,7 +7,7 @@ use foxycat_config::{Component, ConfigSchema, Constraint};
 use serde::{Deserialize, Serialize};
 
 /// Known keybinding actions from SPEC-WM-001 FR-WM-020.
-pub const KNOWN_ACTIONS: [&str; 15] = [
+pub const KNOWN_ACTIONS: [&str; 20] = [
     "spawn_terminal",
     "spawn_files",
     "toggle_launcher",
@@ -23,10 +23,15 @@ pub const KNOWN_ACTIONS: [&str; 15] = [
     "snap_right",
     "toggle_maximize",
     "restore_or_minimize",
+    "volume_down",
+    "volume_up",
+    "volume_mute",
+    "brightness_down",
+    "brightness_up",
 ];
 
 /// Default keybindings (FR-WM-020).
-pub const DEFAULT_KEYBINDINGS: [(&str, &str); 15] = [
+pub const DEFAULT_KEYBINDINGS: [(&str, &str); 20] = [
     ("spawn_terminal", "Super+Return"),
     ("spawn_files", "Super+E"),
     ("toggle_launcher", "Super+Space"),
@@ -42,6 +47,11 @@ pub const DEFAULT_KEYBINDINGS: [(&str, &str); 15] = [
     ("snap_right", "Super+Right"),
     ("toggle_maximize", "Super+Up"),
     ("restore_or_minimize", "Super+Down"),
+    ("volume_down", "XF86AudioLowerVolume"),
+    ("volume_up", "XF86AudioRaiseVolume"),
+    ("volume_mute", "XF86AudioMute"),
+    ("brightness_down", "XF86MonBrightnessDown"),
+    ("brightness_up", "XF86MonBrightnessUp"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -291,6 +301,11 @@ pub enum KeyAction {
     SnapRight,
     ToggleMaximize,
     RestoreOrMinimize,
+    VolumeDown,
+    VolumeUp,
+    VolumeMute,
+    BrightnessDown,
+    BrightnessUp,
 }
 
 impl KeyAction {
@@ -311,6 +326,11 @@ impl KeyAction {
             "snap_right" => Self::SnapRight,
             "toggle_maximize" => Self::ToggleMaximize,
             "restore_or_minimize" => Self::RestoreOrMinimize,
+            "volume_down" => Self::VolumeDown,
+            "volume_up" => Self::VolumeUp,
+            "volume_mute" => Self::VolumeMute,
+            "brightness_down" => Self::BrightnessDown,
+            "brightness_up" => Self::BrightnessUp,
             _ => return None,
         })
     }
@@ -400,17 +420,27 @@ fn chord_error(message: impl Into<String>) -> ChordError {
 
 /// Parses a single chord string per FR-WM-020: case-insensitive modifiers from
 /// `Super`, `Ctrl`, `Alt`, `Shift`; at least one of `Super`/`Ctrl`/`Alt`
-/// required; a non-empty key name (xkbcommon keysym name) at the end.
+/// required unless the key is a standalone `XF86*` media/function keysym; a
+/// non-empty key name (xkbcommon keysym name) at the end.
 pub fn parse_chord(chord: &str) -> Result<Chord, ChordError> {
     let mut parts: Vec<&str> = chord.split('+').collect();
-    if parts.len() < 2 {
+    let key = parts.pop().expect("at least one part");
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return Err(chord_error("missing or invalid key name"));
+    }
+    if parts.is_empty() {
+        if key
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("XF86"))
+        {
+            return Ok(Chord {
+                modifiers: Modifiers::default(),
+                key: key.to_owned(),
+            });
+        }
         return Err(chord_error(
             "chord must contain at least one modifier and a key",
         ));
-    }
-    let key = parts.pop().expect("at least two parts");
-    if key.is_empty() || key.chars().any(char::is_whitespace) {
-        return Err(chord_error("missing or invalid key name"));
     }
 
     let mut modifiers = Modifiers::default();
@@ -526,6 +556,14 @@ mod tests {
             "Super+Ctrl+Alt+Shift+Page_Down"
         );
         assert_eq!(parse_chord("Super+Space").unwrap().key, "Space");
+        let media = parse_chord("XF86AudioRaiseVolume").unwrap();
+        assert_eq!(media.modifiers, Modifiers::default());
+        assert_eq!(media.normalized(), "XF86AudioRaiseVolume");
+        assert_eq!(
+            parse_chord("xf86MonBrightnessUp").unwrap().key,
+            "xf86MonBrightnessUp"
+        );
+        assert!(parse_chord("Shift+XF86AudioMute").is_err());
     }
 
     #[test]
@@ -572,6 +610,11 @@ mod tests {
         assert!(has(KeyAction::CyclePrevWindow, "Alt+Shift+Tab"));
         assert!(has(KeyAction::WorkspaceNext, "Super+Page_Down"));
         assert!(has(KeyAction::RestoreOrMinimize, "Super+Down"));
+        assert!(has(KeyAction::VolumeUp, "XF86AudioRaiseVolume"));
+        assert!(has(KeyAction::VolumeDown, "XF86AudioLowerVolume"));
+        assert!(has(KeyAction::VolumeMute, "XF86AudioMute"));
+        assert!(has(KeyAction::BrightnessUp, "XF86MonBrightnessUp"));
+        assert!(has(KeyAction::BrightnessDown, "XF86MonBrightnessDown"));
 
         // Disabled and unknown actions are skipped when compiling.
         let mut config = WmConfig::default();

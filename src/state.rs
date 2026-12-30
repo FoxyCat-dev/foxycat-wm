@@ -1334,6 +1334,11 @@ impl FoxycatWm {
             KeyAction::SnapRight => self.snap_focused(false),
             KeyAction::ToggleMaximize => self.toggle_maximize_focused(),
             KeyAction::RestoreOrMinimize => self.restore_or_minimize_focused(),
+            KeyAction::VolumeDown => self.spawn_app("foxycat-shell", &["--volume-down"]),
+            KeyAction::VolumeUp => self.spawn_app("foxycat-shell", &["--volume-up"]),
+            KeyAction::VolumeMute => self.spawn_app("foxycat-shell", &["--volume-mute"]),
+            KeyAction::BrightnessDown => self.spawn_app("foxycat-shell", &["--brightness-down"]),
+            KeyAction::BrightnessUp => self.spawn_app("foxycat-shell", &["--brightness-up"]),
         }
     }
 
