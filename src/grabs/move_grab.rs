@@ -34,7 +34,8 @@ impl PointerGrab<FoxycatWm> for MoveSurfaceGrab {
         handle.motion(data, None, event);
 
         let delta = event.location - self.start_data.location;
-        let new_location = (self.initial_window_location.to_f64() + delta).to_i32_round();
+        let desired = (self.initial_window_location.to_f64() + delta).to_i32_round();
+        let new_location = data.clamp_window_location(&self.window, desired);
         data.space
             .map_element(self.window.clone(), new_location, true);
         data.update_toplevel_location(&self.window, new_location);

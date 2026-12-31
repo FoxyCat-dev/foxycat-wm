@@ -144,6 +144,33 @@ impl XdgShellHandler for FoxycatWm {
         }
     }
 
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if self.session_locked() {
+            return;
+        }
+        if let Some(id) = self.toplevel_id_for_surface(surface.wl_surface()) {
+            self.maximize_toplevel(id);
+        }
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if self.session_locked() {
+            return;
+        }
+        if let Some(id) = self.toplevel_id_for_surface(surface.wl_surface()) {
+            self.unmaximize_toplevel(id);
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if self.session_locked() {
+            return;
+        }
+        if let Some(id) = self.toplevel_id_for_surface(surface.wl_surface()) {
+            self.minimize_toplevel(id);
+        }
+    }
+
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
         // TODO popup grabs
     }
