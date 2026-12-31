@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
+        allocator::{Format, dmabuf::Dmabuf},
+        egl::EGLDevice,
         renderer::{
-            ImportMemWl,
+            ImportDma, ImportMemWl,
             damage::OutputDamageTracker,
             gles::{GlesRenderer, GlesTexture},
         },
@@ -23,7 +25,21 @@ use crate::{
     FoxycatWm,
     output_render::OutputRenderElement,
     screencopy::{ScreencopyBackend, ScreencopyRequest, capture_output_to_shm},
+    state::DmabufImporter,
 };
+
+struct WinitDmabufImporter {
+    backend: Rc<RefCell<WinitGraphicsBackend<GlesRenderer>>>,
+}
+
+impl DmabufImporter for WinitDmabufImporter {
+    fn import_dmabuf(&self, dmabuf: &Dmabuf) -> bool {
+        self.backend
+            .try_borrow_mut()
+            .map(|mut backend| backend.renderer().import_dmabuf(dmabuf, None).is_ok())
+            .unwrap_or(false)
+    }
+}
 
 struct WinitScreencopyBackend {
     backend: Rc<RefCell<WinitGraphicsBackend<GlesRenderer>>>,
@@ -57,6 +73,22 @@ pub fn init_winit(
     state.screencopy_backend = Some(Rc::new(RefCell::new(WinitScreencopyBackend {
         backend: backend.clone(),
     })));
+    // REQ: FR-WM-028 — nested Wayland EGL may expose a real DRM render node
+    // (hardware host); advertise dmabuf feedback when available and fall back
+    // to v3 on software-only EGL devices.
+    let (render_node, dmabuf_formats) = {
+        let mut backend_guard = backend.borrow_mut();
+        let renderer = backend_guard.renderer();
+        let formats: Vec<Format> = renderer.dmabuf_formats().iter().copied().collect();
+        let render_node = EGLDevice::device_for_display(renderer.egl_context().display())
+            .ok()
+            .and_then(|device| device.try_get_render_node().ok().flatten());
+        (render_node, formats)
+    };
+    let dmabuf_importer: Rc<dyn DmabufImporter> = Rc::new(WinitDmabufImporter {
+        backend: backend.clone(),
+    });
+    state.install_dmabuf_support(dmabuf_formats, render_node, dmabuf_importer);
 
     let mode = Mode {
         size: backend.borrow().window_size(),

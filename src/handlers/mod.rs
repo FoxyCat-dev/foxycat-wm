@@ -435,6 +435,7 @@ smithay::delegate_session_lock!(FoxycatWm);
 smithay::delegate_xwayland_shell!(FoxycatWm);
 smithay::delegate_xwayland_keyboard_grab!(FoxycatWm);
 smithay::delegate_cursor_shape!(FoxycatWm);
+smithay::delegate_dmabuf!(FoxycatWm);
 
 #[cfg(test)]
 mod input_popup_tests {

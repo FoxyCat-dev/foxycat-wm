@@ -69,6 +69,7 @@ use crate::{
     },
     output_render::OutputRenderElement,
     screencopy::{ScreencopyBackend, ScreencopyRequest, capture_output_to_shm},
+    state::DmabufImporter,
     window::WmRenderElement,
 };
 
@@ -153,6 +154,19 @@ struct UdevState<R> {
     keyboards: Vec<smithay::reexports::input::Device>,
     loop_handle: LoopHandle<'static, FoxycatWm>,
     warned_outputs: HashSet<String>,
+}
+
+struct UdevDmabufImporter<R> {
+    state: Rc<RefCell<UdevState<R>>>,
+}
+
+impl<R: ImportDma + 'static> DmabufImporter for UdevDmabufImporter<R> {
+    fn import_dmabuf(&self, dmabuf: &Dmabuf) -> bool {
+        self.state
+            .try_borrow_mut()
+            .map(|mut state| state.renderer.import_dmabuf(dmabuf, None).is_ok())
+            .unwrap_or(false)
+    }
 }
 
 fn connector_name(info: &connector::Info) -> String {
@@ -336,7 +350,8 @@ where
 {
     wm.shm_state.update_formats(renderer.shm_formats());
 
-    let renderer_formats: Vec<Format> = renderer.dmabuf_formats().iter().copied().collect();
+    let dmabuf_formats: Vec<Format> = renderer.dmabuf_formats().iter().copied().collect();
+    let renderer_formats = dmabuf_formats.clone();
     let allocator = GbmAllocator::new(
         gbm.clone(),
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
@@ -381,6 +396,12 @@ where
         state: state.clone(),
         _marker: PhantomData,
     })));
+    // REQ: FR-WM-028 — advertise linux-dmabuf with DRM feedback so XWayland
+    // Glamor can open the render node and enable DRI3/Present for X11 clients.
+    let dmabuf_importer: Rc<dyn DmabufImporter> = Rc::new(UdevDmabufImporter {
+        state: state.clone(),
+    });
+    wm.install_dmabuf_support(dmabuf_formats, Some(node), dmabuf_importer);
     wm.backend_runtime = Some(Box::new(state.clone()));
     state.borrow_mut().reconcile_outputs(wm);
 
