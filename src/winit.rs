@@ -5,6 +5,7 @@ use std::time::Duration;
 use smithay::{
     backend::{
         renderer::{
+            ImportMemWl,
             damage::OutputDamageTracker,
             gles::{GlesRenderer, GlesTexture},
         },
@@ -47,9 +48,12 @@ pub fn init_winit(
     event_loop: &mut EventLoop<FoxycatWm>,
     state: &mut FoxycatWm,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (backend, winit) = winit::init()?;
+    let (backend, winit) = winit::init::<GlesRenderer>()?;
     let backend = Rc::new(RefCell::new(backend));
     state.nested_winit = true;
+    state
+        .shm_state
+        .update_formats(backend.borrow_mut().renderer().shm_formats());
     state.screencopy_backend = Some(Rc::new(RefCell::new(WinitScreencopyBackend {
         backend: backend.clone(),
     })));
