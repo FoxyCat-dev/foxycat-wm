@@ -116,31 +116,41 @@ impl Decorations {
     }
 
     fn button_size(&self) -> i32 {
-        (self.titlebar_height - 2 * self.theme.spacing.small as i32).max(1)
+        (self.titlebar_height - 2 * self.theme.spacing.small as i32).max(20)
     }
 
     fn button_gap(&self) -> i32 {
-        self.theme.spacing.xs.ceil() as i32
+        // macOS-style traffic-light controls sit together as a compact leading
+        // group; hit targets remain 28px square without overlapping.
+        0
     }
 
     fn button_margin(&self) -> i32 {
-        self.theme.spacing.small.ceil() as i32
+        self.theme.spacing.medium.ceil() as i32
+    }
+
+    fn traffic_light_radius(&self) -> f32 {
+        (self.theme.spacing.small * 1.75).max(5.0)
     }
 
     /// Geometry of the three titlebar buttons in frame-local logical
-    /// coordinates, ordered minimize, maximize, close.
+    /// coordinates, ordered close, minimize, maximize on the leading edge.
     pub fn button_rects(
         &self,
-        frame_width: i32,
+        _frame_width: i32,
     ) -> [(DecorationButton, Rectangle<i32, Logical>); 3] {
         let size = self.button_size();
         let gap = self.button_gap();
         let margin = self.button_margin();
-        let y = margin;
-        let close_x = (frame_width - margin - size).max(0);
-        let maximize_x = (close_x - gap - size).max(0);
-        let minimize_x = (maximize_x - gap - size).max(0);
+        let y = ((self.titlebar_height - size) / 2).max(0);
+        let close_x = margin;
+        let minimize_x = close_x + size + gap;
+        let maximize_x = minimize_x + size + gap;
         [
+            (
+                DecorationButton::Close,
+                Rectangle::new(Point::from((close_x, y)), Size::from((size, size))),
+            ),
             (
                 DecorationButton::Minimize,
                 Rectangle::new(Point::from((minimize_x, y)), Size::from((size, size))),
@@ -148,10 +158,6 @@ impl Decorations {
             (
                 DecorationButton::Maximize,
                 Rectangle::new(Point::from((maximize_x, y)), Size::from((size, size))),
-            ),
-            (
-                DecorationButton::Close,
-                Rectangle::new(Point::from((close_x, y)), Size::from((size, size))),
             ),
         ]
     }
@@ -251,55 +257,72 @@ impl Decorations {
         }
 
         let buttons = self.button_rects(width);
-        let buttons_left = buttons[0].1.loc.x;
-        let text_left =
-            self.theme.spacing.medium.ceil() as i32 + self.theme.spacing.small.ceil() as i32;
-        let text_right = (buttons_left - self.theme.spacing.medium.ceil() as i32).max(text_left);
+        let buttons_right = buttons
+            .iter()
+            .map(|(_, rect)| rect.loc.x + rect.size.w)
+            .max()
+            .unwrap_or(0);
+        let text_left = buttons_right + self.theme.spacing.medium.ceil() as i32;
+        let text_right = (width - self.theme.spacing.large.ceil() as i32).max(text_left);
+        let max_text_width = (text_right - text_left).max(0);
         let text_color = if active {
             colors.text
         } else {
             colors.text_muted
         };
-        if !self.fonts.is_empty() && !title.is_empty() && text_right > text_left {
-            self.draw_title(
-                out,
-                width,
-                height,
-                title,
-                text_left,
-                text_right - text_left,
-                text_color,
-            );
+        if !self.fonts.is_empty() && !title.is_empty() && max_text_width > 0 {
+            let font_size = self.theme.typography.font_size_body;
+            let text = self.fonts.elide_text(title, font_size, max_text_width);
+            if !text.is_empty() {
+                let text_width = self.fonts.text_width(&text, font_size);
+                let centered = ((width as f32 - text_width) / 2.0).round() as i32;
+                let max_left = (text_right - text_width.ceil() as i32).max(text_left);
+                let start = centered.clamp(text_left, max_left);
+                self.draw_title(
+                    out, width, height, &text, start, text_left, text_right, text_color,
+                );
+            }
         }
 
         for (button, rect) in buttons {
             let is_hovered = hovered == Some(button);
-            let (background, icon_color) = if is_hovered {
-                match button {
-                    DecorationButton::Close => (Some(colors.error), colors.on_primary),
-                    DecorationButton::Minimize | DecorationButton::Maximize => {
-                        (Some(colors.primary), colors.on_primary)
-                    }
-                }
-            } else {
-                (
-                    None,
-                    if active {
-                        colors.text
-                    } else {
-                        colors.text_muted
-                    },
-                )
+            let base = match button {
+                DecorationButton::Close => colors.error,
+                DecorationButton::Minimize => colors.warning,
+                DecorationButton::Maximize => colors.success,
             };
-            if let Some(background) = background {
-                fill_rounded_rect(out, width, height, rect, self.theme.radii.small, background);
-            }
+            let dot_color = if !active {
+                mix(colors.text_muted, surface, 0.45)
+            } else if is_hovered {
+                mix(base, colors.text, 0.12)
+            } else {
+                base
+            };
+            let radius = self.traffic_light_radius();
+            let dot_size = (radius * 2.0).round().max(2.0) as i32;
+            let dot = Rectangle::new(
+                Point::from((
+                    rect.loc.x + (rect.size.w - dot_size) / 2,
+                    rect.loc.y + (rect.size.h - dot_size) / 2,
+                )),
+                Size::from((dot_size, dot_size)),
+            );
+            fill_rounded_rect(out, width, height, dot, radius, dot_color);
             let icon = match button {
                 DecorationButton::Minimize => &self.icons.minimize,
                 DecorationButton::Maximize => &self.icons.maximize,
                 DecorationButton::Close => &self.icons.close,
             };
-            draw_icon_centered(out, width, height, rect, icon, icon_color);
+            let icon_color = colors.background;
+            draw_icon_centered(
+                out,
+                width,
+                height,
+                dot,
+                icon,
+                icon_color,
+                if active { 0.42 } else { 0.36 },
+            );
         }
     }
 
@@ -309,19 +332,16 @@ impl Decorations {
         out: &mut [u8],
         width: i32,
         height: i32,
-        title: &str,
+        text: &str,
         left: i32,
-        max_width: i32,
+        clip_left: i32,
+        clip_right: i32,
         color: Color,
     ) {
         let Some(primary) = self.fonts.primary() else {
             return;
         };
         let font_size = self.theme.typography.font_size_body;
-        let text = self.fonts.elide_text(title, font_size, max_width);
-        if text.is_empty() {
-            return;
-        }
         let scaled = primary.as_scaled(font_px_scale(primary, font_size));
         let baseline = ((height as f32 - (scaled.ascent() - scaled.descent())) / 2.0
             + scaled.ascent())
@@ -344,7 +364,7 @@ impl Decorations {
                     if y < 0 || y >= height || y <= 1 || y >= height - 1 {
                         return;
                     }
-                    if x < left || x >= left + max_width || x < 0 || x >= width {
+                    if x < clip_left || x >= clip_right || x < 0 || x >= width {
                         return;
                     }
                     blend(out, width, x, y, color, coverage);
@@ -470,6 +490,10 @@ impl FontStack {
         let glyph_id = font.glyph_id(ch);
         font.as_scaled(font_px_scale(font, font_size))
             .h_advance(glyph_id)
+    }
+
+    fn text_width(&self, text: &str, font_size: f32) -> f32 {
+        text.chars().map(|ch| self.advance(ch, font_size)).sum()
     }
 
     fn elide_text(&self, text: &str, font_size: f32, max_width: i32) -> String {
@@ -618,16 +642,15 @@ fn draw_icon_centered(
     rect: Rectangle<i32, Logical>,
     icon: &DecodedIcon,
     color: Color,
+    icon_scale: f32,
 ) {
     if icon.width <= 0 || icon.height <= 0 {
         return;
     }
-    // Draw titlebar icons slightly smaller than the button so the controls
-    // feel airy like BreezeDark. Bilinear alpha sampling keeps the scaled
-    // glyphs smooth.
-    const ICON_SCALE: f32 = 0.75;
-    let target_width = ((icon.width as f32 * ICON_SCALE).round() as i32).max(1);
-    let target_height = ((icon.height as f32 * ICON_SCALE).round() as i32).max(1);
+    // Bilinear alpha sampling keeps scaled titlebar glyphs smooth inside the
+    // compact traffic-light circles.
+    let target_width = ((icon.width as f32 * icon_scale).round() as i32).max(1);
+    let target_height = ((icon.height as f32 * icon_scale).round() as i32).max(1);
     let x0 = rect.loc.x + (rect.size.w - target_width) / 2;
     let y0 = rect.loc.y + (rect.size.h - target_height) / 2;
     let scale_x = icon.width as f32 / target_width as f32;
@@ -686,17 +709,17 @@ mod tests {
         assert_eq!(
             rects.map(|(button, _)| button),
             [
+                DecorationButton::Close,
                 DecorationButton::Minimize,
                 DecorationButton::Maximize,
-                DecorationButton::Close,
             ]
         );
-        // Close is right-most, buttons inside the titlebar and non-overlapping.
+        // macOS-style leading traffic lights: close, minimize, maximize.
         assert!(rects[0].1.loc.x < rects[1].1.loc.x);
         assert!(rects[1].1.loc.x < rects[2].1.loc.x);
         assert!(
             rects[2].1.loc.x + rects[2].1.size.w <= 320,
-            "close button stays inside frame"
+            "leading buttons stay inside frame"
         );
         for (_, rect) in rects {
             assert!(rect.loc.y >= 0);
@@ -704,6 +727,10 @@ mod tests {
         }
         assert!(
             rects[0].1.loc.x + rects[0].1.size.w <= rects[1].1.loc.x,
+            "close/minimize do not overlap"
+        );
+        assert!(
+            rects[1].1.loc.x + rects[1].1.size.w <= rects[2].1.loc.x,
             "minimize/maximize do not overlap"
         );
     }
@@ -719,9 +746,9 @@ mod tests {
             ));
             assert_eq!(deco.hit_test(frame, center, true), FrameHit::Button(button));
         }
-        // Middle of the titlebar is a drag region.
+        // Middle of the titlebar away from the leading controls is a drag region.
         assert_eq!(
-            deco.hit_test(frame, Point::from((80.0, 12.0)), true),
+            deco.hit_test(frame, Point::from((160.0, 12.0)), true),
             FrameHit::Titlebar
         );
         // Edges/corners resize.
@@ -751,7 +778,7 @@ mod tests {
         );
         // Client-side decorations never hit compositor decorations.
         assert_eq!(
-            deco.hit_test(frame, Point::from((80.0, 12.0)), false),
+            deco.hit_test(frame, Point::from((160.0, 12.0)), false),
             FrameHit::Content
         );
     }
@@ -781,8 +808,10 @@ mod tests {
         let sep = at(80, height - 1);
         let border = theme.colors.border;
         assert_eq!(&sep[..3], &[border.r, border.g, border.b]);
-        // Hovered close button background uses error token (at button corner interior).
-        let (_, close_rect) = deco.button_rects(width)[2];
+        // Hovered close control circle uses the error token (slightly brightened)
+        // at an interior point between the traffic-light center and its rim.
+        let (_, close_rect) = deco.button_rects(width)[0];
+        let (_, maximize_rect) = deco.button_rects(width)[2];
         let mut hovered = vec![0u8; (width * height * 4) as usize];
         deco.render_titlebar(
             "FoxyCat",
@@ -791,13 +820,17 @@ mod tests {
             Some(DecorationButton::Close),
             &mut hovered,
         );
-        let index = (((close_rect.loc.y + 2) * width + close_rect.loc.x + 2) * 4) as usize;
-        let error = theme.colors.error;
+        let sample_x = close_rect.loc.x + close_rect.size.w / 2;
+        let sample_y = close_rect.loc.y + close_rect.size.h / 2 - 5;
+        let index = ((sample_y * width + sample_x) * 4) as usize;
+        let hover_color = mix(theme.colors.error, theme.colors.text, 0.12);
         assert_eq!(
             &hovered[index..index + 3],
-            &[error.r, error.g, error.b],
-            "hovered close button uses error token"
+            &[hover_color.r, hover_color.g, hover_color.b],
+            "hovered close control uses error token"
         );
+        // The three colored controls are distinct and live at the leading edge.
+        assert!(close_rect.loc.x < maximize_rect.loc.x);
         // Inactive titlebar is darker than active (uses background token mix).
         let mut inactive = vec![0u8; (width * height * 4) as usize];
         deco.render_titlebar("FoxyCat", width, false, None, &mut inactive);
