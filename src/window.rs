@@ -236,6 +236,21 @@ impl ManagedWindow {
         }
     }
 
+    /// Updates the window's activated state and server-side titlebar visuals;
+    /// returns whether the client activation state changed.
+    pub fn set_activated(&self, activated: bool) -> bool {
+        let changed = self.inner.set_activated(activated);
+        let mut decoration = self
+            .decoration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if decoration.active != activated {
+            decoration.active = activated;
+            decoration.mark_dirty();
+        }
+        changed
+    }
+
     pub fn set_title(&self, title: impl Into<String>) {
         let title = title.into();
         let mut decoration = self
@@ -463,15 +478,7 @@ impl SpaceElement for ManagedWindow {
     }
 
     fn set_activate(&self, activated: bool) {
-        self.inner.set_activated(activated);
-        let mut decoration = self
-            .decoration
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if decoration.active != activated {
-            decoration.active = activated;
-            decoration.mark_dirty();
-        }
+        self.set_activated(activated);
     }
 
     fn output_enter(&self, output: &Output, overlap: Rectangle<i32, Logical>) {
