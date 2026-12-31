@@ -591,6 +591,34 @@ impl FoxycatWm {
         }
     }
 
+    /// Clamps a floating window's frame origin to the work area so its
+    /// titlebar/controls cannot be dragged behind the panel or off-screen.
+    pub(crate) fn clamp_window_location(
+        &self,
+        window: &ManagedWindow,
+        desired: Point<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        let Some(area) = self
+            .work_area_for_window(window)
+            .or_else(|| self.work_area())
+        else {
+            return desired;
+        };
+        clamp_location_to_area(area, window.frame_size(), desired)
+    }
+
+    pub(crate) fn toplevel_id_for_surface(&self, surface: &WlSurface) -> Option<u64> {
+        self.toplevels
+            .iter()
+            .find(|entry| {
+                entry
+                    .window
+                    .toplevel()
+                    .is_some_and(|toplevel| toplevel.wl_surface() == surface)
+            })
+            .map(|entry| entry.id)
+    }
+
     pub(crate) fn output_under_pointer(&self) -> Option<Output> {
         if let Some(pointer) = self.seat.get_pointer() {
             let position = pointer.current_location();
@@ -1509,7 +1537,7 @@ impl FoxycatWm {
                 state.states.unset(xdg_toplevel::State::TiledBottom);
                 match layout {
                     WindowLayout::Floating => {
-                        state.size = None;
+                        state.size = content_size;
                     }
                     WindowLayout::Maximized => {
                         state.states.set(xdg_toplevel::State::Maximized);
@@ -1554,12 +1582,11 @@ impl FoxycatWm {
         }
     }
 
-    pub(crate) fn toggle_maximize_toplevel(&mut self, id: u64) {
+    pub(crate) fn maximize_toplevel(&mut self, id: u64) {
         let Some(index) = self.toplevels.iter().position(|entry| entry.id == id) else {
             return;
         };
         if self.toplevels[index].layout == WindowLayout::Maximized {
-            self.restore_floating(id);
             return;
         }
         self.save_restore_geometry(index);
@@ -1568,6 +1595,28 @@ impl FoxycatWm {
         };
         self.toplevels[index].layout = WindowLayout::Maximized;
         self.configure_layout(id, WindowLayout::Maximized, Some(area.loc), Some(area.size));
+    }
+
+    pub(crate) fn unmaximize_toplevel(&mut self, id: u64) {
+        let is_maximized = self
+            .toplevels
+            .iter()
+            .find(|entry| entry.id == id)
+            .is_some_and(|entry| entry.layout == WindowLayout::Maximized);
+        if is_maximized {
+            self.restore_floating(id);
+        }
+    }
+
+    pub(crate) fn toggle_maximize_toplevel(&mut self, id: u64) {
+        let Some(entry) = self.toplevels.iter().find(|entry| entry.id == id) else {
+            return;
+        };
+        if entry.layout == WindowLayout::Maximized {
+            self.unmaximize_toplevel(id);
+        } else {
+            self.maximize_toplevel(id);
+        }
     }
 
     fn toggle_maximize_focused(&mut self) {
@@ -1899,6 +1948,22 @@ fn chosen_decoration_mode(
     }
 }
 
+/// Clamps a desired frame origin to the work area. If the frame is larger
+/// than the work area in an axis, it pins to the work area's start edge so the
+/// titlebar remains visible and reachable.
+pub(crate) fn clamp_location_to_area(
+    area: Rectangle<i32, Logical>,
+    frame_size: Size<i32, Logical>,
+    desired: Point<i32, Logical>,
+) -> Point<i32, Logical> {
+    let max_x = (area.loc.x + (area.size.w - frame_size.w.max(1)).max(0)).max(area.loc.x);
+    let max_y = (area.loc.y + (area.size.h - frame_size.h.max(1)).max(0)).max(area.loc.y);
+    Point::from((
+        desired.x.clamp(area.loc.x, max_x),
+        desired.y.clamp(area.loc.y, max_y),
+    ))
+}
+
 #[cfg(test)]
 mod decoration_tests {
     use super::*;
@@ -1916,6 +1981,30 @@ mod decoration_tests {
         assert_eq!(
             chosen_decoration_mode(Some(Mode::ClientSide)),
             Mode::ClientSide
+        );
+    }
+
+    // REQ: FR-WM-012/FR-WM-016 — drag clamping keeps a titlebar inside the
+    // panel-excluded work area and pins oversized windows to its top/left.
+    #[test]
+    fn clamp_location_keeps_titlebar_in_work_area() {
+        let area = Rectangle::new(Point::from((0, 34)), Size::from((1366, 734)));
+        let frame = Size::from((800, 500));
+        assert_eq!(
+            clamp_location_to_area(area, frame, Point::from((100, 0))),
+            Point::from((100, 34))
+        );
+        assert_eq!(
+            clamp_location_to_area(area, frame, Point::from((-50, 900))),
+            Point::from((0, 268))
+        );
+        assert_eq!(
+            clamp_location_to_area(area, frame, Point::from((1000, 200))),
+            Point::from((566, 200))
+        );
+        assert_eq!(
+            clamp_location_to_area(area, Size::from((1600, 900)), Point::from((-20, 10))),
+            Point::from((0, 34))
         );
     }
 }
