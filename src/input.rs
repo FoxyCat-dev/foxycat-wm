@@ -30,7 +30,7 @@ impl FoxycatWm {
                     serial,
                     time,
                     |state, mods, key_handle| {
-                        if pressed && !state.session_locked() {
+                        if !state.session_locked() {
                             let modifiers = Modifiers {
                                 super_key: mods.logo,
                                 ctrl: mods.ctrl,
@@ -42,7 +42,8 @@ impl FoxycatWm {
                                 .iter()
                                 .map(|sym| xkb::keysym_get_name(*sym))
                                 .collect();
-                            if state.handle_keyboard_key(modifiers, &key_names, true) {
+                            let handled = state.handle_keyboard_key(modifiers, &key_names, pressed);
+                            if pressed && handled {
                                 return FilterResult::Intercept(true);
                             }
                         }

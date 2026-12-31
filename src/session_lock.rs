@@ -355,6 +355,9 @@ impl SessionLockHandler for FoxycatWm {
         };
 
         let restore_focus = self.focused_toplevel;
+        if self.focus_switcher.is_some() {
+            self.finish_focus_switcher(false);
+        }
         self.clear_normal_focus_for_lock();
         self.active_session_lock = Some(ActiveSessionLock {
             locker: Some(confirmation),

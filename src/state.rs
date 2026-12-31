@@ -100,6 +100,25 @@ pub struct ToplevelEntry {
     pub layout: WindowLayout,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct FocusSwitcher {
+    order: Vec<u64>,
+    selected_index: usize,
+    original_focus: Option<u64>,
+    initial_history: Vec<u64>,
+}
+
+fn advance_switcher_index(index: usize, len: usize, reverse: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if reverse {
+        if index == 0 { len - 1 } else { index - 1 }
+    } else {
+        (index + 1) % len
+    }
+}
+
 pub struct FoxycatWm {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -116,6 +135,7 @@ pub struct FoxycatWm {
     pub focused_toplevel: Option<u64>,
     keybindings: Vec<CompiledKeybinding>,
     focus_history: Vec<u64>,
+    pub(crate) focus_switcher: Option<FocusSwitcher>,
     minimized: HashSet<u64>,
     next_toplevel_id: u64,
     decorations: Arc<Decorations>,
@@ -297,6 +317,7 @@ impl FoxycatWm {
             focused_toplevel: None,
             keybindings,
             focus_history: Vec::new(),
+            focus_switcher: None,
             minimized: HashSet::new(),
             next_toplevel_id: 1,
             decorations,
@@ -960,6 +981,10 @@ impl FoxycatWm {
     }
 
     fn remove_toplevel_at(&mut self, position: usize) {
+        if self.focus_switcher.is_some() {
+            self.focus_switcher = None;
+            self.broadcast_focus_switcher();
+        }
         let entry = self.toplevels.remove(position);
         self.space.unmap_elem(&entry.window);
         self.focus_history.retain(|id| *id != entry.id);
@@ -988,6 +1013,9 @@ impl FoxycatWm {
     /// Focuses and raises the managed window owning `surface`, switching to
     /// its workspace if needed (used by xdg_activation).
     pub(crate) fn activate_surface(&mut self, surface: &WlSurface) {
+        if self.focus_switcher.is_some() {
+            self.finish_focus_switcher(false);
+        }
         if let Some(entry) = self.toplevels.iter().find(|entry| {
             entry
                 .window
@@ -1115,6 +1143,9 @@ impl FoxycatWm {
     }
 
     pub(crate) fn focus_window(&mut self, window: &ManagedWindow, serial: Serial) {
+        if self.focus_switcher.is_some() {
+            self.finish_focus_switcher(false);
+        }
         let Some(id) = self
             .toplevels
             .iter()
@@ -1161,6 +1192,9 @@ impl FoxycatWm {
     }
 
     fn activate_workspace(&mut self, workspace_id: u64) -> Result<(), WorkspaceError> {
+        if self.focus_switcher.is_some() && workspace_id != self.workspaces.active_id() {
+            self.finish_focus_switcher(false);
+        }
         let diff = self.workspaces.activate_workspace(workspace_id)?;
         if diff.is_empty() {
             return Ok(());
@@ -1182,6 +1216,9 @@ impl FoxycatWm {
     }
 
     fn focus_toplevel_command(&mut self, toplevel_id: u64, request_id: u64) -> Response {
+        if self.focus_switcher.is_some() {
+            self.finish_focus_switcher(false);
+        }
         let Some((workspace_id, window)) = self
             .toplevels
             .iter()
@@ -1332,7 +1369,18 @@ impl FoxycatWm {
         pressed: bool,
     ) -> bool {
         if !pressed {
+            if self.focus_switcher.is_some() && !modifiers.alt {
+                self.finish_focus_switcher(false);
+            }
             return false;
+        }
+        if self.focus_switcher.is_some()
+            && key_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("Escape"))
+        {
+            self.finish_focus_switcher(true);
+            return true;
         }
         let Some(action) = self
             .keybindings
@@ -1342,6 +1390,14 @@ impl FoxycatWm {
         else {
             return false;
         };
+        if self.focus_switcher.is_some()
+            && !matches!(
+                action,
+                KeyAction::CycleNextWindow | KeyAction::CyclePrevWindow
+            )
+        {
+            self.finish_focus_switcher(false);
+        }
         self.perform_key_action(action);
         true
     }
@@ -1393,50 +1449,152 @@ impl FoxycatWm {
         }
     }
 
-    fn cycle_focus(&mut self, reverse: bool) {
+    fn active_workspace_candidates(&self) -> Vec<u64> {
         let active = self.workspaces.active_id();
-        let candidate_ids: Vec<u64> = self
+        let ids: Vec<u64> = self
             .toplevels
             .iter()
             .filter(|entry| entry.workspace_id == active)
             .map(|entry| entry.id)
             .collect();
-        if candidate_ids.is_empty() {
-            return;
-        }
         let mut order: Vec<u64> = self
             .focus_history
             .iter()
             .copied()
-            .filter(|id| candidate_ids.contains(id))
+            .filter(|id| ids.contains(id))
             .collect();
-        for id in candidate_ids {
-            if !order.contains(&id) {
-                order.push(id);
-            }
+        let mut remaining: Vec<u64> = ids.into_iter().filter(|id| !order.contains(id)).collect();
+        remaining.sort_unstable();
+        order.extend(remaining);
+        order
+    }
+
+    fn cycle_focus(&mut self, reverse: bool) {
+        let mut candidates = self.active_workspace_candidates();
+        if candidates.is_empty() {
+            self.finish_focus_switcher(false);
+            return;
         }
-        let target = if self.focused_toplevel.is_none() {
-            if reverse {
-                *order.last().expect("non-empty order")
-            } else {
-                order[0]
+        if self.focus_switcher.is_none() {
+            if let Some(current) = self.focused_toplevel
+                && let Some(position) = candidates.iter().position(|id| *id == current)
+            {
+                let current = candidates.remove(position);
+                candidates.insert(0, current);
             }
-        } else if order.len() == 1 {
-            order[0]
-        } else if reverse {
-            *order.last().expect("non-empty order")
-        } else {
-            order[1]
-        };
-        let Some(position) = self.toplevels.iter().position(|entry| entry.id == target) else {
+            let len = candidates.len();
+            let selected_index = if self.focused_toplevel.is_none() {
+                if reverse { 0 } else { len - 1 }
+            } else {
+                0
+            };
+            self.focus_switcher = Some(FocusSwitcher {
+                order: candidates,
+                selected_index,
+                original_focus: self.focused_toplevel,
+                initial_history: self.focus_history.clone(),
+            });
+        }
+        let Some(switcher) = self.focus_switcher.as_mut() else {
             return;
         };
-        let window = self.toplevels[position].window.clone();
+        // Drop candidates that vanished since the session started.
+        let alive_ids: HashSet<u64> = self.toplevels.iter().map(|entry| entry.id).collect();
+        let selected_id = switcher
+            .order
+            .get(switcher.selected_index)
+            .copied()
+            .filter(|id| alive_ids.contains(id));
+        if switcher.order.iter().any(|id| !alive_ids.contains(id)) {
+            let current_id = selected_id;
+            switcher.order.retain(|id| alive_ids.contains(id));
+            if switcher.order.is_empty() {
+                self.finish_focus_switcher(false);
+                return;
+            }
+            switcher.selected_index = current_id
+                .and_then(|id| switcher.order.iter().position(|candidate| *candidate == id))
+                .unwrap_or_else(|| switcher.selected_index.min(switcher.order.len() - 1));
+        }
+        let len = switcher.order.len();
+        if len == 0 {
+            self.finish_focus_switcher(false);
+            return;
+        }
+        switcher.selected_index = advance_switcher_index(switcher.selected_index, len, reverse);
+        let target = switcher.order[switcher.selected_index];
+        let Some(entry) = self.toplevels.iter().find(|entry| entry.id == target) else {
+            self.finish_focus_switcher(false);
+            return;
+        };
+        let window = entry.window.clone();
         let serial = SERIAL_COUNTER.next_serial();
         self.set_focus_by_id(Some(target), serial);
         if self.space.element_location(&window).is_some() {
             self.space.raise_element(&window, true);
         }
+        self.broadcast_focus_switcher();
+    }
+
+    fn broadcast_focus_switcher(&self) {
+        let Some(handle) = &self.ipc_handle else {
+            return;
+        };
+        let Some(switcher) = &self.focus_switcher else {
+            handle.broadcast_window_switcher(false, None, Vec::new());
+            return;
+        };
+        let toplevels: Vec<IpcToplevelInfo> = switcher
+            .order
+            .iter()
+            .filter_map(|id| self.toplevels.iter().find(|entry| entry.id == *id))
+            .map(Self::toplevel_info)
+            .collect();
+        let selected = switcher.order.get(switcher.selected_index).copied();
+        handle.broadcast_window_switcher(true, selected, toplevels);
+    }
+
+    pub(crate) fn finish_focus_switcher(&mut self, cancel: bool) {
+        let Some(switcher) = self.focus_switcher.take() else {
+            return;
+        };
+        let alive: HashSet<u64> = self.toplevels.iter().map(|entry| entry.id).collect();
+        if cancel {
+            let serial = SERIAL_COUNTER.next_serial();
+            if let Some(original) = switcher.original_focus.filter(|id| alive.contains(id)) {
+                self.set_focus_by_id(Some(original), serial);
+            } else {
+                self.set_focus_by_id(None, serial);
+            }
+            self.focus_history = switcher
+                .initial_history
+                .into_iter()
+                .filter(|id| alive.contains(id))
+                .collect();
+        } else if let Some(selected) = switcher
+            .order
+            .get(switcher.selected_index)
+            .copied()
+            .filter(|id| alive.contains(id))
+        {
+            if self.focused_toplevel != Some(selected) {
+                let serial = SERIAL_COUNTER.next_serial();
+                self.set_focus_by_id(Some(selected), serial);
+            }
+            let mut history = vec![selected];
+            for id in switcher
+                .order
+                .iter()
+                .copied()
+                .chain(switcher.initial_history)
+            {
+                if id != selected && alive.contains(&id) && !history.contains(&id) {
+                    history.push(id);
+                }
+            }
+            self.focus_history = history;
+        }
+        self.broadcast_focus_switcher();
     }
 
     fn activate_workspace_relative(&mut self, forward: bool) {
@@ -2006,5 +2164,19 @@ mod decoration_tests {
             clamp_location_to_area(area, Size::from((1600, 900)), Point::from((-20, 10))),
             Point::from((0, 34))
         );
+    }
+
+    // REQ: FR-WM-027 — repeated switcher advances wrap through every
+    // candidate in both directions instead of bouncing between two windows.
+    #[test]
+    fn switcher_index_cycles_all_candidates() {
+        assert_eq!(advance_switcher_index(0, 3, false), 1);
+        assert_eq!(advance_switcher_index(1, 3, false), 2);
+        assert_eq!(advance_switcher_index(2, 3, false), 0);
+        assert_eq!(advance_switcher_index(0, 3, true), 2);
+        assert_eq!(advance_switcher_index(2, 3, true), 1);
+        assert_eq!(advance_switcher_index(1, 1, false), 0);
+        assert_eq!(advance_switcher_index(1, 1, true), 0);
+        assert_eq!(advance_switcher_index(0, 0, false), 0);
     }
 }
