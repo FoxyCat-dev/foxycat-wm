@@ -6,6 +6,7 @@
 //! without a Wayland display; [`crate::window::ManagedWindow`] wires it into
 //! Smithay's space and render elements.
 
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use foxycat_theme::{Color, Theme, decode_bundled_icon};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -321,41 +322,35 @@ impl Decorations {
         if text.is_empty() {
             return;
         }
-        let line = primary.horizontal_line_metrics(font_size);
-        let baseline = match line {
-            Some(line) => {
-                ((height as f32 - (line.ascent - line.descent)) / 2.0 + line.ascent).round() as i32
-            }
-            None => (height as f32 * 0.75).round() as i32,
-        };
+        let scaled = primary.as_scaled(font_px_scale(primary, font_size));
+        let baseline = ((height as f32 - (scaled.ascent() - scaled.descent())) / 2.0
+            + scaled.ascent())
+        .round() as i32;
         let mut pen_x = left as f32;
         for ch in text.chars() {
             let Some(font) = self.fonts.font_for(ch) else {
                 continue;
             };
-            let (metrics, coverage) = font.rasterize(ch, font_size);
-            let glyph_x = pen_x.round() as i32 + metrics.xmin;
-            let glyph_top = baseline - (metrics.ymin + metrics.height as i32);
-            let glyph_width = metrics.width as i32;
-            let glyph_height = metrics.height as i32;
-            for gy in 0..glyph_height {
-                let y = glyph_top + gy;
-                if y < 0 || y >= height || y <= 1 || y >= height - 1 {
-                    continue;
-                }
-                for gx in 0..glyph_width {
-                    let x = glyph_x + gx;
+            let glyph_id = font.glyph_id(ch);
+            let scale = font_px_scale(font, font_size);
+            let glyph = glyph_id.with_scale_and_position(scale, point(pen_x, baseline as f32));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let origin_x = bounds.min.x.round() as i32;
+                let origin_y = bounds.min.y.round() as i32;
+                outlined.draw(|gx, gy, coverage| {
+                    let x = origin_x + gx as i32;
+                    let y = origin_y + gy as i32;
+                    if y < 0 || y >= height || y <= 1 || y >= height - 1 {
+                        return;
+                    }
                     if x < left || x >= left + max_width || x < 0 || x >= width {
-                        continue;
+                        return;
                     }
-                    let alpha = coverage[(gy * glyph_width + gx) as usize];
-                    if alpha == 0 {
-                        continue;
-                    }
-                    blend(out, width, x, y, color, f32::from(alpha) / 255.0);
-                }
+                    blend(out, width, x, y, color, coverage);
+                });
             }
-            pen_x += metrics.advance_width;
+            pen_x += font.as_scaled(scale).h_advance(glyph_id);
         }
     }
 }
@@ -380,7 +375,7 @@ const CJK_FALLBACK_FAMILIES: &[&str] = &[
 ];
 
 struct FontStack {
-    fonts: Vec<fontdue::Font>,
+    fonts: Vec<FontVec>,
 }
 
 impl FontStack {
@@ -411,9 +406,8 @@ impl FontStack {
             fonts.push(font);
         }
 
-        let primary_covers_cjk = fonts.first().is_some_and(|font| {
-            font.lookup_glyph_index('あ') != 0 && font.lookup_glyph_index('日') != 0
-        });
+        let covers_cjk = |font: &FontVec| font.glyph_id('あ').0 != 0 && font.glyph_id('日').0 != 0;
+        let primary_covers_cjk = fonts.first().is_some_and(covers_cjk);
         if !primary_covers_cjk {
             for name in CJK_FALLBACK_FAMILIES {
                 let Some(id) = query_name(name) else {
@@ -425,7 +419,7 @@ impl FontStack {
                 let Some(font) = load_face(&db, id) else {
                     continue;
                 };
-                if font.lookup_glyph_index('あ') != 0 && font.lookup_glyph_index('日') != 0 {
+                if covers_cjk(&font) {
                     fonts.push(font);
                     break;
                 }
@@ -448,33 +442,34 @@ impl FontStack {
         self.fonts.is_empty()
     }
 
-    fn primary(&self) -> Option<&fontdue::Font> {
+    fn primary(&self) -> Option<&FontVec> {
         self.fonts.first()
     }
 
-    fn font_for(&self, ch: char) -> Option<&fontdue::Font> {
+    fn font_for(&self, ch: char) -> Option<&FontVec> {
         let primary = self.fonts.first()?;
-        if primary.lookup_glyph_index(ch) != 0 {
+        if primary.glyph_id(ch).0 != 0 {
             return Some(primary);
         }
         self.fonts
             .iter()
             .skip(1)
-            .find(|font| font.lookup_glyph_index(ch) != 0)
+            .find(|font| font.glyph_id(ch).0 != 0)
             .or(Some(primary))
     }
 
     #[cfg(test)]
     fn covers_char(&self, ch: char) -> bool {
-        self.fonts
-            .iter()
-            .any(|font| font.lookup_glyph_index(ch) != 0)
+        self.fonts.iter().any(|font| font.glyph_id(ch).0 != 0)
     }
 
     fn advance(&self, ch: char, font_size: f32) -> f32 {
-        self.font_for(ch)
-            .map(|font| font.metrics(ch, font_size).advance_width)
-            .unwrap_or(0.0)
+        let Some(font) = self.font_for(ch) else {
+            return 0.0;
+        };
+        let glyph_id = font.glyph_id(ch);
+        font.as_scaled(font_px_scale(font, font_size))
+            .h_advance(glyph_id)
     }
 
     fn elide_text(&self, text: &str, font_size: f32, max_width: i32) -> String {
@@ -506,18 +501,17 @@ impl FontStack {
     }
 }
 
-fn load_face(db: &fontdb::Database, id: fontdb::ID) -> Option<fontdue::Font> {
+fn load_face(db: &fontdb::Database, id: fontdb::ID) -> Option<FontVec> {
     db.with_face_data(id, |data, face_index| {
-        fontdue::Font::from_bytes(
-            data,
-            fontdue::FontSettings {
-                collection_index: face_index,
-                load_substitutions: false,
-                ..Default::default()
-            },
-        )
-        .ok()
+        FontVec::try_from_vec_and_index(data.to_vec(), face_index).ok()
     })?
+}
+
+/// Convert an em-size in pixels to `ab_glyph`'s pixel-height scale for a face.
+fn font_px_scale(font: &FontVec, em_size: f32) -> PxScale {
+    let units_per_em = font.units_per_em().unwrap_or(1000.0);
+    let height = font.height_unscaled().max(1.0);
+    PxScale::from(em_size * height / units_per_em)
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
