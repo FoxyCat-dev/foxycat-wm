@@ -11,6 +11,10 @@ use foxycat_ipc::{
     ToplevelInfo as IpcToplevelInfo, error_codes,
 };
 use smithay::{
+    backend::{
+        allocator::{Format, dmabuf::Dmabuf},
+        drm::DrmNode,
+    },
     desktop::{LayerSurface, PopupManager, Space, Window, layer_map_for_output},
     input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorIcon},
     output::Output,
@@ -37,6 +41,7 @@ use smithay::{
     wayland::{
         compositor::{CompositorClientState, CompositorState, with_states},
         cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufState},
         idle_inhibit::IdleInhibitManagerState,
         input_method::InputMethodManagerState,
         output::OutputManagerState,
@@ -108,6 +113,14 @@ pub(crate) struct FocusSwitcher {
     initial_history: Vec<u64>,
 }
 
+/// Type-erased renderer dmabuf import used by the Wayland dmabuf handler
+/// (`FR-WM-028`). Backends hold their renderer behind `Rc<RefCell<_>>`, so
+/// the importer borrows it fallibly instead of requiring `&mut FoxycatWm`
+/// renderer access.
+pub(crate) trait DmabufImporter {
+    fn import_dmabuf(&self, dmabuf: &Dmabuf) -> bool;
+}
+
 fn advance_switcher_index(index: usize, len: usize, reverse: bool) -> usize {
     if len == 0 {
         return 0;
@@ -174,6 +187,10 @@ pub struct FoxycatWm {
     // Keep the active backend runtime (for example the udev renderer state)
     // alive for the lifetime of the compositor.
     pub(crate) backend_runtime: Option<Box<dyn std::any::Any>>,
+    /// Wayland dmabuf / XWayland DRI3 state (FR-WM-028).
+    pub dmabuf_state: DmabufState,
+    pub(crate) dmabuf_importer: Option<Rc<dyn DmabufImporter>>,
+    pub(crate) dmabuf_node: Option<DrmNode>,
     /// True for the nested winit development backend; lock confirmation uses a
     /// short redraw fallback because the host compositor may withhold frame
     /// callbacks for occluded nested windows.
@@ -340,6 +357,9 @@ impl FoxycatWm {
             _ipc_server: ipc_server,
             socket_name,
             backend_runtime: None,
+            dmabuf_state: DmabufState::new(),
+            dmabuf_importer: None,
+            dmabuf_node: None,
             nested_winit: false,
             compositor_state,
             xdg_shell_state,
@@ -367,6 +387,56 @@ impl FoxycatWm {
             popups,
             seat,
         }
+    }
+
+    /// Advertises `zwp_linux_dmabuf_v1` and registers the backend renderer's
+    /// dmabuf importer (FR-WM-028). When a DRM render node is available this
+    /// creates a v4+ global with default feedback carrying the main device and
+    /// supported formats/modifiers so XWayland Glamor can enable DRI3; without
+    /// a render node (software-only nested setups) it falls back to v3.
+    pub(crate) fn install_dmabuf_support(
+        &mut self,
+        formats: Vec<Format>,
+        node: Option<DrmNode>,
+        importer: Rc<dyn DmabufImporter>,
+    ) {
+        if formats.is_empty() {
+            tracing::warn!("renderer advertises no dmabuf formats; zwp_linux_dmabuf_v1 disabled");
+            return;
+        }
+        let feedback = node.and_then(|node| match dmabuf_feedback(node.dev_id(), &formats) {
+            Ok(feedback) => Some((node, feedback)),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to build dmabuf feedback; falling back to dmabuf v3"
+                );
+                None
+            }
+        });
+        match feedback {
+            Some((node, feedback)) => {
+                self.dmabuf_node = Some(node);
+                let _ = self
+                    .dmabuf_state
+                    .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
+                tracing::info!(
+                    main_device = node.dev_id(),
+                    formats = formats.len(),
+                    "advertised zwp_linux_dmabuf_v1 with default feedback (XWayland DRI3 enabled)"
+                );
+            }
+            None => {
+                let _ = self
+                    .dmabuf_state
+                    .create_global::<Self>(&self.display_handle, formats.clone());
+                tracing::info!(
+                    formats = formats.len(),
+                    "advertised zwp_linux_dmabuf_v1 v3 (no DRM render node feedback)"
+                );
+            }
+        }
+        self.dmabuf_importer = Some(importer);
     }
 
     fn init_wayland_listener(
@@ -2106,6 +2176,13 @@ fn chosen_decoration_mode(
     }
 }
 
+fn dmabuf_feedback(
+    main_device: libc::dev_t,
+    formats: &[Format],
+) -> std::io::Result<DmabufFeedback> {
+    DmabufFeedbackBuilder::new(main_device, formats.iter().copied()).build()
+}
+
 /// Clamps a desired frame origin to the work area. If the frame is larger
 /// than the work area in an axis, it pins to the work area's start edge so the
 /// titlebar remains visible and reachable.
@@ -2120,6 +2197,33 @@ pub(crate) fn clamp_location_to_area(
         desired.x.clamp(area.loc.x, max_x),
         desired.y.clamp(area.loc.y, max_y),
     ))
+}
+
+#[cfg(test)]
+mod dmabuf_tests {
+    use super::*;
+    use smithay::backend::allocator::{Fourcc, Modifier};
+
+    // REQ: FR-WM-028 — the default linux-dmabuf feedback builds for the main
+    // DRM device and renderer formats/modifiers without requiring a GPU.
+    #[test]
+    fn dmabuf_feedback_builds_for_main_device_and_formats() {
+        let formats = vec![
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+            Format {
+                code: Fourcc::Xrgb8888,
+                modifier: Modifier::Linear,
+            },
+        ];
+        let feedback = dmabuf_feedback(1, &formats).expect("dmabuf feedback");
+        let duplicate = dmabuf_feedback(1, &formats).expect("dmabuf feedback");
+        assert_eq!(feedback, duplicate);
+        let other_device = dmabuf_feedback(2, &formats).expect("dmabuf feedback");
+        assert_ne!(feedback, other_device);
+    }
 }
 
 #[cfg(test)]
