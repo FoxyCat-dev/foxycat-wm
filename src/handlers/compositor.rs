@@ -55,6 +55,11 @@ impl CompositorHandler for FoxycatWm {
         };
 
         xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
+        if let Some(smithay::desktop::PopupKind::InputMethod(popup)) =
+            self.popups.find_popup(surface)
+        {
+            self.reposition_input_method_popup(&popup);
+        }
         super::layer_shell::handle_commit(self, surface);
         resize_grab::handle_commit(&mut self.space, surface);
         self.sync_toplevel_locations();

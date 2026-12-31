@@ -40,17 +40,17 @@ features = [
 # Shared crates consumed via pinned git revision (SPEC-COMMON-001 FR-COMMON-023).
 [dependencies.foxycat-config]
 git = "https://github.com/FoxyCat-dev/foxycat-common"
-rev = "ce70baa6c2e210a5430357b42e7556e58d1bef65"
+rev = "b6d18d37e7f6b5b44618816c17cace36a6ece0e2"
 package = "foxycat-config"
 
 [dependencies.foxycat-ipc]
 git = "https://github.com/FoxyCat-dev/foxycat-common"
-rev = "ce70baa6c2e210a5430357b42e7556e58d1bef65"
+rev = "b6d18d37e7f6b5b44618816c17cace36a6ece0e2"
 package = "foxycat-ipc"
 
 [dependencies.foxycat-theme]
 git = "https://github.com/FoxyCat-dev/foxycat-common"
-rev = "ce70baa6c2e210a5430357b42e7556e58d1bef65"
+rev = "b6d18d37e7f6b5b44618816c17cace36a6ece0e2"
 package = "foxycat-theme"
 
 [dev-dependencies]

@@ -5,7 +5,10 @@ mod xdg_shell;
 use std::os::unix::io::OwnedFd;
 
 use smithay::{
-    desktop::{PopupKind, PopupManager, find_popup_root_surface},
+    desktop::{
+        PopupKind, PopupManager, find_popup_root_surface, layer_map_for_output,
+        utils::bbox_from_surface_tree,
+    },
     input::{
         Seat, SeatHandler, SeatState,
         pointer::{CursorIcon, CursorImageStatus, PointerHandle},
@@ -281,8 +284,95 @@ impl OutputHandler for FoxycatWm {}
 // Text input and input methods (FR-WM-026)
 //
 
+fn place_input_popup(
+    cursor: Rectangle<i32, Logical>,
+    popup_width: i32,
+    popup_height: i32,
+    bounds_width: i32,
+    bounds_height: i32,
+) -> (Point<i32, Logical>, (i32, i32)) {
+    const GAP: i32 = 4;
+    let cursor_x = cursor.loc.x.max(0);
+    let cursor_y = cursor.loc.y.max(0);
+    let cursor_height = cursor.size.h.max(0);
+    let popup_width = popup_width.max(1);
+    let popup_height = popup_height.max(1);
+    let x = if cursor_x + popup_width > bounds_width {
+        (bounds_width - popup_width).max(0)
+    } else {
+        cursor_x
+    };
+    let below = cursor_y + cursor_height + GAP;
+    let y = if below + popup_height <= bounds_height {
+        below
+    } else {
+        (cursor_y - popup_height - GAP).max(0)
+    };
+    ((x, y).into(), (cursor_x - x, cursor_y - y))
+}
+
+impl FoxycatWm {
+    /// Positions an input-method popup adjacent to the focused client's text
+    /// input cursor rectangle without covering it, clamped to the focused
+    /// surface/output bounds (FR-WM-026). The `text_input_rectangle` event
+    /// sent to the input method is expressed relative to the popup surface so
+    /// it can align its candidate UI around the cursor.
+    pub(crate) fn reposition_input_method_popup(&mut self, surface: &InputMethodPopupSurface) {
+        let Some(parent) = surface.get_parent().map(|parent| parent.surface.clone()) else {
+            return;
+        };
+        let cursor = surface.text_input_rectangle();
+        let popup_bbox = bbox_from_surface_tree(surface.wl_surface(), (0, 0));
+        let popup_width = popup_bbox.size.w.max(1);
+        let popup_height = popup_bbox.size.h.max(1);
+        let (bounds_width, bounds_height) = if let Some(entry) = self
+            .toplevels
+            .iter()
+            .find(|entry| entry.window.target_wl_surface().as_ref() == Some(&parent))
+        {
+            let size = entry.window.content_size();
+            (size.w.max(1), size.h.max(1))
+        } else if let Some(size) = self.space.outputs().find_map(|output| {
+            let map = layer_map_for_output(output);
+            map.layers()
+                .find(|layer| layer.wl_surface() == &parent)
+                .map(|layer| layer.bbox().size)
+        }) {
+            (size.w.max(1), size.h.max(1))
+        } else if let Some(bounds) = self.output_bounds() {
+            (bounds.size.w.max(1), bounds.size.h.max(1))
+        } else {
+            return;
+        };
+
+        let (location, relative) = place_input_popup(
+            cursor,
+            popup_width,
+            popup_height,
+            bounds_width,
+            bounds_height,
+        );
+        surface.set_location(location);
+        surface.surface_role.text_input_rectangle(
+            relative.0,
+            relative.1,
+            cursor.size.w,
+            cursor.size.h,
+        );
+        tracing::debug!(
+            x = location.x,
+            y = location.y,
+            popup_width,
+            popup_height,
+            cursor = ?cursor,
+            "positioned input method popup"
+        );
+    }
+}
+
 impl InputMethodHandler for FoxycatWm {
     fn new_popup(&mut self, surface: InputMethodPopupSurface) {
+        self.reposition_input_method_popup(&surface);
         let popup = PopupKind::InputMethod(surface);
         tracing::debug!(
             surface = ?popup.wl_surface(),
@@ -308,16 +398,12 @@ impl InputMethodHandler for FoxycatWm {
     }
 
     fn popup_repositioned(&mut self, surface: InputMethodPopupSurface) {
-        tracing::debug!(
-            location = ?surface.location(),
-            "input method popup repositioned"
-        );
+        self.reposition_input_method_popup(&surface);
     }
 
     fn parent_geometry(&self, _parent: &WlSurface) -> Rectangle<i32, Logical> {
-        // Text-input cursor rectangles are relative to the focused client's
-        // content surface, which matches the origin used when rendering the
-        // window/layer and its attached input-method popup.
+        // Popups are positioned relative to each focused surface's local
+        // origin; smithay's window/layer rendering adds the surface offsets.
         Rectangle::default()
     }
 }
@@ -349,3 +435,31 @@ smithay::delegate_session_lock!(FoxycatWm);
 smithay::delegate_xwayland_shell!(FoxycatWm);
 smithay::delegate_xwayland_keyboard_grab!(FoxycatWm);
 smithay::delegate_cursor_shape!(FoxycatWm);
+
+#[cfg(test)]
+mod input_popup_tests {
+    use super::place_input_popup;
+    use smithay::utils::{Point, Rectangle, Size};
+
+    // REQ: FR-WM-026 — the IME popup is placed below the cursor when it fits,
+    // above when near the bottom edge, clamped horizontally, and the event
+    // rectangle is relative to the popup surface (negative y when below).
+    #[test]
+    fn input_popup_placement_avoids_cursor_rectangle() {
+        let cursor = Rectangle::new(Point::from((300, 120)), Size::from((2, 20)));
+        let (location, relative) = place_input_popup(cursor, 180, 80, 1000, 800);
+        assert_eq!(location, Point::from((300, 144)));
+        assert_eq!(relative, (0, -24));
+
+        // Near the bottom: flip above the cursor.
+        let cursor = Rectangle::new(Point::from((900, 720)), Size::from((2, 20)));
+        let (location, relative) = place_input_popup(cursor, 180, 80, 1000, 800);
+        assert_eq!(location, Point::from((820, 636)));
+        assert_eq!(relative, (80, 84));
+
+        // Near the right edge: clamp to bounds width.
+        let cursor = Rectangle::new(Point::from((200, 100)), Size::from((2, 20)));
+        let (location, _) = place_input_popup(cursor, 900, 80, 1000, 800);
+        assert_eq!(location.x, 100);
+    }
+}
