@@ -328,6 +328,7 @@ impl InputMethodHandler for FoxycatWm {
 
 smithay::delegate_input_method_manager!(FoxycatWm);
 smithay::delegate_text_input_manager!(FoxycatWm);
+smithay::delegate_virtual_keyboard_manager!(FoxycatWm);
 
 smithay::delegate_compositor!(FoxycatWm);
 smithay::delegate_output!(FoxycatWm);
