@@ -43,6 +43,7 @@ struct WindowDecoration {
     hovered: Option<DecorationButton>,
     content_width: i32,
     content_height: i32,
+    content_loc: Point<i32, Logical>,
     buffer: MemoryRenderBuffer,
     dirty: bool,
 }
@@ -57,6 +58,7 @@ impl WindowDecoration {
             hovered: None,
             content_width: 1,
             content_height: 1,
+            content_loc: Point::from((0, 0)),
             buffer: MemoryRenderBuffer::new(Fourcc::Abgr8888, (1, 1), 1, Transform::Normal, None),
             dirty: true,
         }
@@ -78,13 +80,33 @@ impl WindowDecoration {
         ))
     }
 
+    /// Offset from the managed element's render origin to the client's
+    /// surface origin (logical pixels). Server-side frames render the
+    /// titlebar at the frame origin and the client below it; CSD clients
+    /// render their surface at the render origin reported via
+    /// `ManagedWindow::geometry().loc`.
+    fn content_offset(&self) -> Point<i32, Logical> {
+        if self.server_side {
+            Point::from((
+                -self.content_loc.x,
+                self.decorations.titlebar_height() - self.content_loc.y,
+            ))
+        } else {
+            Point::from((0, 0))
+        }
+    }
+
     fn refresh_from_window(&mut self, window: &Window) {
-        let size = window_content_size(window);
-        let width = size.w.max(1);
-        let height = size.h.max(1);
-        if self.content_width != width || self.content_height != height {
+        let geometry = window_content_geometry(window);
+        let width = geometry.size.w.max(1);
+        let height = geometry.size.h.max(1);
+        if self.content_width != width
+            || self.content_height != height
+            || self.content_loc != geometry.loc
+        {
             self.content_width = width;
             self.content_height = height;
+            self.content_loc = geometry.loc;
             self.dirty = true;
         }
     }
@@ -113,13 +135,17 @@ impl WindowDecoration {
     }
 }
 
-fn window_content_size(window: &Window) -> Size<i32, Logical> {
-    let size = if let Some(x11) = window.x11_surface() {
-        x11.geometry().size
+fn window_content_geometry(window: &Window) -> Rectangle<i32, Logical> {
+    if let Some(x11) = window.x11_surface() {
+        let size = x11.geometry().size;
+        Rectangle::from_size(Size::from((size.w.max(1), size.h.max(1))))
     } else {
-        window.geometry().size
-    };
-    Size::from((size.w.max(1), size.h.max(1)))
+        let geometry = window.geometry();
+        Rectangle::new(
+            geometry.loc,
+            Size::from((geometry.size.w.max(1), geometry.size.h.max(1))),
+        )
+    }
 }
 
 /// A managed toplevel window (xdg-shell or XWayland X11) with optional
@@ -265,6 +291,14 @@ impl ManagedWindow {
         ))
     }
 
+    /// Offset from the element render origin to the client's surface origin.
+    pub fn content_offset(&self) -> Point<i32, Logical> {
+        self.decoration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .content_offset()
+    }
+
     /// Re-reads the client surface geometry so titlebar width tracks content
     /// resizes. Call after commits or before rendering.
     pub fn sync_content_size(&self) {
@@ -295,8 +329,8 @@ impl ManagedWindow {
         point: Point<f64, Logical>,
     ) -> Option<FrameHit> {
         let local = point - frame_origin.to_f64();
-        let frame = Rectangle::from_size(self.frame_size()).to_f64();
-        if frame.contains(local) {
+        let bounds = self.bbox().to_f64();
+        if bounds.contains(local) {
             Some(self.hit_test(local))
         } else {
             None
@@ -304,7 +338,7 @@ impl ManagedWindow {
     }
 
     pub fn content_point(&self, local: Point<f64, Logical>) -> Point<f64, Logical> {
-        local - Point::from((0.0, f64::from(self.titlebar_height())))
+        local - self.content_offset().to_f64()
     }
 
     pub fn surface_under_content(
@@ -314,16 +348,14 @@ impl ManagedWindow {
         smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
         Point<i32, Logical>,
     )> {
-        let content_point = self.content_point(local);
+        let offset = self.content_offset();
+        let content_point = local - offset.to_f64();
         if self.server_side() && content_point.y < 0.0 {
             return None;
         }
         self.inner
             .surface_under(content_point, WindowSurfaceType::ALL)
-            .map(|(surface, location)| {
-                let offset = Point::from((0, self.titlebar_height()));
-                (surface, location + offset)
-            })
+            .map(|(surface, location)| (surface, location + offset))
     }
 }
 
@@ -359,33 +391,69 @@ impl IsAlive for ManagedWindow {
 
 impl SpaceElement for ManagedWindow {
     fn geometry(&self) -> Rectangle<i32, Logical> {
-        Rectangle::from_size(self.frame_size())
+        let decoration = self
+            .decoration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let size = decoration.frame_size();
+        if decoration.server_side {
+            Rectangle::from_size(size)
+        } else {
+            // Smithay subtracts this loc from the space location to derive
+            // the render origin, aligning the space geometry with the
+            // client's visible xdg_surface window geometry.
+            Rectangle::new(decoration.content_loc, size)
+        }
     }
 
     fn bbox(&self) -> Rectangle<i32, Logical> {
-        Rectangle::from_size(self.frame_size())
+        let (server_side, titlebar, width, content_offset) = {
+            let decoration = self
+                .decoration
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let size = decoration.frame_size();
+            (
+                decoration.server_side,
+                decoration.decorations.titlebar_height(),
+                size.w,
+                decoration.content_offset(),
+            )
+        };
+        let inner_bbox = self.inner.bbox_with_popups();
+        if server_side {
+            let titlebar_rect = Rectangle::from_size(Size::from((width, titlebar)));
+            let content_rect = Rectangle::new(inner_bbox.loc + content_offset, inner_bbox.size);
+            titlebar_rect.merge(content_rect)
+        } else {
+            inner_bbox
+        }
     }
 
     fn is_in_input_region(&self, point: &Point<f64, Logical>) -> bool {
-        if self.server_side() {
-            let frame = Rectangle::from_size(self.frame_size()).to_f64();
+        let decoration = self
+            .decoration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if decoration.server_side {
+            let frame_size = decoration.frame_size();
+            let frame = Rectangle::from_size(frame_size).to_f64();
             if !frame.contains(*point) {
                 return false;
             }
-            let titlebar = f64::from(self.titlebar_height());
+            let titlebar = f64::from(decoration.titlebar_height());
             if point.y < titlebar {
                 return true;
             }
-            self.inner
-                .is_in_input_region(&(*point - Point::from((0.0, titlebar))))
-                || self
-                    .decoration
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            let content_point = *point - decoration.content_offset().to_f64();
+            self.inner.is_in_input_region(&content_point)
+                || decoration
                     .decorations
-                    .hit_test(self.frame_size(), *point, true)
+                    .hit_test(frame_size, *point, true)
                     .ne(&FrameHit::Content)
         } else {
+            // For CSD windows Space has already passed surface-origin
+            // coordinates (render_location = space location - geometry.loc).
             self.inner.is_in_input_region(point)
         }
     }
@@ -407,8 +475,9 @@ impl SpaceElement for ManagedWindow {
     }
 
     fn output_enter(&self, output: &Output, overlap: Rectangle<i32, Logical>) {
-        let offset = self.titlebar_height();
-        let overlap = Rectangle::new(overlap.loc - Point::from((0, offset)), overlap.size);
+        let bbox_loc = self.bbox().loc;
+        let content_offset = self.content_offset();
+        let overlap = Rectangle::new(overlap.loc + bbox_loc - content_offset, overlap.size);
         self.inner.output_enter(output, overlap);
     }
 
@@ -436,10 +505,11 @@ where
         scale: Scale<f64>,
         alpha: f32,
     ) -> Vec<C> {
+        self.sync_content_size();
         let server_side = self.server_side();
-        let titlebar_height = self.titlebar_height();
-        let content_location = if server_side {
-            location + Point::from((0, titlebar_height)).to_physical_precise_round(scale)
+        let content_offset = self.content_offset();
+        let content_location = if content_offset != Point::from((0, 0)) {
+            location + content_offset.to_physical_precise_round(scale)
         } else {
             location
         };

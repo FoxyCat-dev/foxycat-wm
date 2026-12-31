@@ -72,7 +72,7 @@ impl DecorationIcons {
 /// Shared decoration renderer and metrics, built once from the active theme.
 pub struct Decorations {
     theme: Theme,
-    font: Option<fontdue::Font>,
+    fonts: FontStack,
     titlebar_height: i32,
     hit_margin: i32,
     icons: DecorationIcons,
@@ -81,7 +81,7 @@ pub struct Decorations {
 impl Decorations {
     /// Builds decoration resources from the theme tokens and bundled icons.
     pub fn new(theme: Theme) -> Self {
-        let font = load_ui_font(&theme);
+        let fonts = FontStack::load(&theme);
         let titlebar_height =
             (theme.typography.line_height_body + 2.0 * theme.spacing.medium).ceil() as i32;
         let titlebar_height = titlebar_height.max(24);
@@ -89,7 +89,7 @@ impl Decorations {
         Self {
             icons: DecorationIcons::load(&theme),
             theme,
-            font,
+            fonts,
             titlebar_height,
             hit_margin,
         }
@@ -111,7 +111,7 @@ impl Decorations {
 
     #[cfg(test)]
     fn has_font(&self) -> bool {
-        self.font.is_some()
+        !self.fonts.is_empty()
     }
 
     fn button_size(&self) -> i32 {
@@ -259,7 +259,7 @@ impl Decorations {
         } else {
             colors.text_muted
         };
-        if self.font.is_some() && !title.is_empty() && text_right > text_left {
+        if !self.fonts.is_empty() && !title.is_empty() && text_right > text_left {
             self.draw_title(
                 out,
                 width,
@@ -313,15 +313,15 @@ impl Decorations {
         max_width: i32,
         color: Color,
     ) {
-        let Some(font) = &self.font else {
+        let Some(primary) = self.fonts.primary() else {
             return;
         };
         let font_size = self.theme.typography.font_size_body;
-        let text = elide_text(font, title, font_size, max_width);
+        let text = self.fonts.elide_text(title, font_size, max_width);
         if text.is_empty() {
             return;
         }
-        let line = font.horizontal_line_metrics(font_size);
+        let line = primary.horizontal_line_metrics(font_size);
         let baseline = match line {
             Some(line) => {
                 ((height as f32 - (line.ascent - line.descent)) / 2.0 + line.ascent).round() as i32
@@ -330,6 +330,9 @@ impl Decorations {
         };
         let mut pen_x = left as f32;
         for ch in text.chars() {
+            let Some(font) = self.fonts.font_for(ch) else {
+                continue;
+            };
             let (metrics, coverage) = font.rasterize(ch, font_size);
             let glyph_x = pen_x.round() as i32 + metrics.xmin;
             let glyph_top = baseline - (metrics.ymin + metrics.height as i32);
@@ -357,63 +360,164 @@ impl Decorations {
     }
 }
 
-fn load_ui_font(theme: &Theme) -> Option<fontdue::Font> {
-    let mut db = fontdb::Database::new();
-    db.load_system_fonts();
-    let family = theme.typography.font_family_ui.as_str();
-    let query = fontdb::Query {
-        families: &[fontdb::Family::Name(family)],
-        weight: fontdb::Weight(theme.typography.font_weight_regular),
-        ..Default::default()
-    };
-    let id = db.query(&query).or_else(|| {
-        db.query(&fontdb::Query {
-            families: &[fontdb::Family::SansSerif],
-            weight: fontdb::Weight(theme.typography.font_weight_regular),
-            ..Default::default()
-        })
-    })?;
+/// Ordered fallback font families covering Japanese/CJK titles when the UI
+/// theme font (typically Latin `Noto Sans`) lacks the glyphs.
+const CJK_FALLBACK_FAMILIES: &[&str] = &[
+    "Noto Sans CJK JP",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK TC",
+    "Noto Sans JP",
+    "Source Han Sans JP",
+    "Source Han Sans SC",
+    "IPAGothic",
+    "IPAPGothic",
+    "TakaoGothic",
+    "VL Gothic",
+    "WenQuanYi Zen Hei",
+    "WenQuanYi Micro Hei",
+    "Droid Sans Fallback",
+    "DejaVu Sans",
+];
+
+struct FontStack {
+    fonts: Vec<fontdue::Font>,
+}
+
+impl FontStack {
+    fn load(theme: &Theme) -> Self {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let weight = fontdb::Weight(theme.typography.font_weight_regular);
+        let query_name = |name: &str| {
+            db.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                weight,
+                ..Default::default()
+            })
+        };
+        let query_sans = || {
+            db.query(&fontdb::Query {
+                families: &[fontdb::Family::SansSerif],
+                weight,
+                ..Default::default()
+            })
+        };
+
+        let mut fonts = Vec::new();
+        let primary_id = query_name(&theme.typography.font_family_ui).or_else(query_sans);
+        if let Some(id) = primary_id
+            && let Some(font) = load_face(&db, id)
+        {
+            fonts.push(font);
+        }
+
+        let primary_covers_cjk = fonts.first().is_some_and(|font| {
+            font.lookup_glyph_index('あ') != 0 && font.lookup_glyph_index('日') != 0
+        });
+        if !primary_covers_cjk {
+            for name in CJK_FALLBACK_FAMILIES {
+                let Some(id) = query_name(name) else {
+                    continue;
+                };
+                if Some(id) == primary_id {
+                    continue;
+                }
+                let Some(font) = load_face(&db, id) else {
+                    continue;
+                };
+                if font.lookup_glyph_index('あ') != 0 && font.lookup_glyph_index('日') != 0 {
+                    fonts.push(font);
+                    break;
+                }
+            }
+        }
+
+        // If neither the theme font nor a CJK font loaded (minimal systems),
+        // try the generic sans family as a last resort.
+        if fonts.is_empty()
+            && let Some(id) = query_sans()
+            && let Some(font) = load_face(&db, id)
+        {
+            fonts.push(font);
+        }
+
+        Self { fonts }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fonts.is_empty()
+    }
+
+    fn primary(&self) -> Option<&fontdue::Font> {
+        self.fonts.first()
+    }
+
+    fn font_for(&self, ch: char) -> Option<&fontdue::Font> {
+        let primary = self.fonts.first()?;
+        if primary.lookup_glyph_index(ch) != 0 {
+            return Some(primary);
+        }
+        self.fonts
+            .iter()
+            .skip(1)
+            .find(|font| font.lookup_glyph_index(ch) != 0)
+            .or(Some(primary))
+    }
+
+    #[cfg(test)]
+    fn covers_char(&self, ch: char) -> bool {
+        self.fonts
+            .iter()
+            .any(|font| font.lookup_glyph_index(ch) != 0)
+    }
+
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        self.font_for(ch)
+            .map(|font| font.metrics(ch, font_size).advance_width)
+            .unwrap_or(0.0)
+    }
+
+    fn elide_text(&self, text: &str, font_size: f32, max_width: i32) -> String {
+        if max_width <= 0 {
+            return String::new();
+        }
+        let max_width = max_width as f32;
+        let full_width: f32 = text.chars().map(|ch| self.advance(ch, font_size)).sum();
+        if full_width <= max_width {
+            return text.to_owned();
+        }
+        let ellipsis = '…';
+        let ellipsis_width = self.advance(ellipsis, font_size);
+        if ellipsis_width > max_width {
+            return String::new();
+        }
+        let mut result = String::new();
+        let mut width = ellipsis_width;
+        for ch in text.chars() {
+            let advance = self.advance(ch, font_size);
+            if width + advance > max_width {
+                break;
+            }
+            result.push(ch);
+            width += advance;
+        }
+        result.push(ellipsis);
+        result
+    }
+}
+
+fn load_face(db: &fontdb::Database, id: fontdb::ID) -> Option<fontdue::Font> {
     db.with_face_data(id, |data, face_index| {
         fontdue::Font::from_bytes(
             data,
             fontdue::FontSettings {
                 collection_index: face_index,
+                load_substitutions: false,
                 ..Default::default()
             },
         )
         .ok()
     })?
-}
-
-fn elide_text(font: &fontdue::Font, text: &str, font_size: f32, max_width: i32) -> String {
-    if max_width <= 0 {
-        return String::new();
-    }
-    let max_width = max_width as f32;
-    let full_width: f32 = text
-        .chars()
-        .map(|ch| font.metrics(ch, font_size).advance_width)
-        .sum();
-    if full_width <= max_width {
-        return text.to_owned();
-    }
-    let ellipsis = '…';
-    let ellipsis_width = font.metrics(ellipsis, font_size).advance_width;
-    if ellipsis_width > max_width {
-        return String::new();
-    }
-    let mut result = String::new();
-    let mut width = ellipsis_width;
-    for ch in text.chars() {
-        let advance = font.metrics(ch, font_size).advance_width;
-        if width + advance > max_width {
-            break;
-        }
-        result.push(ch);
-        width += advance;
-    }
-    result.push(ellipsis);
-    result
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -735,5 +839,41 @@ mod tests {
         assert_eq!(&pixels[bg_index..bg_index + 3], &[0x22, 0x33, 0x44]);
         let top_index = ((width + 80) * 4) as usize;
         assert_eq!(&pixels[top_index..top_index + 3], &[0x22, 0x33, 0x44]);
+    }
+
+    // REQ: FR-WM-011 — titlebar renders localized (Japanese/CJK) titles with
+    // per-glyph fallback instead of tofu when CJK fonts are installed.
+    #[test]
+    fn titlebar_uses_cjk_fallback_for_japanese_titles() {
+        let deco = decorations();
+        if !deco.has_font() {
+            return;
+        }
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let has_cjk_font = CJK_FALLBACK_FAMILIES.iter().any(|name| {
+            db.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                ..Default::default()
+            })
+            .is_some()
+        });
+        if !has_cjk_font {
+            return;
+        }
+        assert!(deco.fonts.covers_char('の'));
+        assert!(deco.fonts.covers_char('設'));
+        assert!(deco.fonts.covers_char('定'));
+
+        let width = 360;
+        let height = deco.titlebar_height();
+        let mut japanese = vec![0u8; (width * height * 4) as usize];
+        let mut blank = vec![0u8; (width * height * 4) as usize];
+        deco.render_titlebar("FoxyCat の設定", width, true, None, &mut japanese);
+        deco.render_titlebar("", width, true, None, &mut blank);
+        assert_ne!(
+            japanese, blank,
+            "Japanese title text renders visible pixels"
+        );
     }
 }

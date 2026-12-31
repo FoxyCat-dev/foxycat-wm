@@ -59,6 +59,7 @@ use smithay::{
         socket::ListeningSocketSource,
         text_input::TextInputManagerState,
         viewporter::ViewporterState,
+        virtual_keyboard::VirtualKeyboardManagerState,
         xdg_activation::XdgActivationState,
         xwayland_keyboard_grab::XWaylandKeyboardGrabState,
         xwayland_shell::XWaylandShellState,
@@ -179,6 +180,7 @@ pub struct FoxycatWm {
     pub session_lock_state: SessionLockManagerState,
     pub text_input_manager_state: TextInputManagerState,
     pub input_method_manager_state: InputMethodManagerState,
+    pub virtual_keyboard_manager_state: VirtualKeyboardManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
     pub popups: PopupManager,
@@ -223,6 +225,8 @@ impl FoxycatWm {
         let text_input_manager_state = TextInputManagerState::new::<Self>(&dh);
         let input_method_manager_state =
             InputMethodManagerState::new::<Self, _>(&dh, |_client| true);
+        let virtual_keyboard_manager_state =
+            VirtualKeyboardManagerState::new::<Self, _>(&dh, |_client| true);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
         let _screencopy_global = dh.create_global::<Self, ZwlrScreencopyManagerV1, _>(3, ());
@@ -336,6 +340,7 @@ impl FoxycatWm {
             session_lock_state,
             text_input_manager_state,
             input_method_manager_state,
+            virtual_keyboard_manager_state,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             popups,
