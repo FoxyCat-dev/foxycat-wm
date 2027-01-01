@@ -10,6 +10,8 @@ use foxycat_ipc::{
     Command, IpcServer, OutputInfo as IpcOutputInfo, RequestHandler, Response, ServerHandle,
     ToplevelInfo as IpcToplevelInfo, error_codes,
 };
+use smithay::backend::allocator::Format;
+use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
 use smithay::{
     desktop::{LayerSurface, PopupManager, Space, Window, layer_map_for_output},
     input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorIcon},
@@ -167,6 +169,9 @@ pub struct FoxycatWm {
     pub cursor_shape_state: CursorShapeManagerState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_formats: Vec<Format>,
+    pub dmabuf_global: Option<DmabufGlobal>,
     pub viewporter_state: ViewporterState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<FoxycatWm>,
@@ -212,6 +217,7 @@ impl FoxycatWm {
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let dmabuf_state = DmabufState::new();
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let popups = PopupManager::default();
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
@@ -327,6 +333,9 @@ impl FoxycatWm {
             cursor_shape_state,
             layer_shell_state,
             shm_state,
+            dmabuf_state,
+            dmabuf_formats: Vec::new(),
+            dmabuf_global: None,
             viewporter_state,
             output_manager_state,
             seat_state,
@@ -346,6 +355,32 @@ impl FoxycatWm {
             popups,
             seat,
         }
+    }
+
+    /// Advertises zwp_linux_dmabuf_v1 using the renderer's supported formats
+    /// and device. Enables GPU-backed Wayland clients (Vulkan/EGL/wgpu) to
+    /// present dmabuf swapchains instead of falling back to software paths.
+    pub(crate) fn advertise_dmabuf(&mut self, device: libc::dev_t, formats: Vec<Format>) {
+        if formats.is_empty() || self.dmabuf_global.is_some() {
+            return;
+        }
+        let feedback = match DmabufFeedbackBuilder::new(device, formats.clone()).build() {
+            Ok(feedback) => feedback,
+            Err(error) => {
+                tracing::warn!(%error, "failed to build dmabuf feedback; not advertising linux-dmabuf");
+                return;
+            }
+        };
+        let global = self
+            .dmabuf_state
+            .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
+        tracing::info!(
+            formats = formats.len(),
+            device,
+            "advertised linux-dmabuf global"
+        );
+        self.dmabuf_formats = formats;
+        self.dmabuf_global = Some(global);
     }
 
     fn init_wayland_listener(

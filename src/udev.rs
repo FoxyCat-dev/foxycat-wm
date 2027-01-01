@@ -337,6 +337,7 @@ where
     wm.shm_state.update_formats(renderer.shm_formats());
 
     let renderer_formats: Vec<Format> = renderer.dmabuf_formats().iter().copied().collect();
+    wm.advertise_dmabuf(node.dev_id(), renderer_formats.clone());
     let allocator = GbmAllocator::new(
         gbm.clone(),
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,

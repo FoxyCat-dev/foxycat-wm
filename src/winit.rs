@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use smithay::backend::allocator::Format;
+use smithay::backend::renderer::ImportDma;
 use smithay::{
     backend::{
         renderer::{
@@ -50,6 +52,17 @@ pub fn init_winit(
     let (backend, winit) = winit::init()?;
     let backend = Rc::new(RefCell::new(backend));
     state.nested_winit = true;
+    let renderer_formats: Vec<Format> = backend
+        .borrow()
+        .renderer()
+        .dmabuf_formats()
+        .iter()
+        .copied()
+        .collect();
+    if let Ok(metadata) = std::fs::metadata("/dev/dri/renderD128") {
+        use std::os::unix::fs::MetadataExt;
+        state.advertise_dmabuf(metadata.rdev() as libc::dev_t, renderer_formats);
+    }
     state.screencopy_backend = Some(Rc::new(RefCell::new(WinitScreencopyBackend {
         backend: backend.clone(),
     })));

@@ -5,6 +5,7 @@ mod xdg_shell;
 use std::os::unix::io::OwnedFd;
 
 use smithay::{
+    backend::allocator::{Buffer, dmabuf::Dmabuf},
     desktop::{PopupKind, PopupManager, find_popup_root_surface},
     input::{
         Seat, SeatHandler, SeatState,
@@ -16,6 +17,7 @@ use smithay::{
     },
     utils::{Logical, Point, Rectangle},
     wayland::{
+        dmabuf::{DmabufGlobal, DmabufHandler, ImportNotifier},
         idle_inhibit::IdleInhibitHandler,
         input_method::{InputMethodHandler, PopupSurface as InputMethodPopupSurface},
         output::OutputHandler,
@@ -323,10 +325,34 @@ impl InputMethodHandler for FoxycatWm {
 }
 
 //
+// Linux dmabuf (zwp_linux_dmabuf_v1)
+//
+
+impl DmabufHandler for FoxycatWm {
+    fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        if self.dmabuf_formats.contains(&dmabuf.format()) {
+            notifier.successful::<Self>();
+        } else {
+            notifier.invalid_format();
+        }
+    }
+}
+
+//
 // Protocol dispatch delegation (Smithay 0.7.1 per-protocol macros)
 //
 
 smithay::delegate_input_method_manager!(FoxycatWm);
+smithay::delegate_dmabuf!(FoxycatWm);
 smithay::delegate_text_input_manager!(FoxycatWm);
 smithay::delegate_virtual_keyboard_manager!(FoxycatWm);
 
